@@ -228,13 +228,6 @@ class PlaybackTests(unittest.TestCase):
         play.toggle()
         self.assertFalse(play.playing)
         self.assertIsNone(play.delay())
-
-    def test_timed_playback_rejects_nonfinite_and_boolean_timestamps(self):
-        for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    Playback(2, [0.0, bad], timed=True, clock=self.clock)
-                self.assertFalse(_timed([0.0, bad]))
         play.toggle()
         play.faster()
         play.faster()
@@ -283,10 +276,11 @@ class PlaybackTests(unittest.TestCase):
 
     def test_timed_playback_rejects_nonfinite_and_boolean_timestamps(self):
         for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    Playback(2, [0.0, bad], timed=True, clock=self.clock)
-                self.assertFalse(_timed([0.0, bad]))
+            for taken in ([bad, 2.0], [-1.0, bad]):
+                with self.subTest(taken=taken):
+                    with self.assertRaises(ValueError):
+                        Playback(2, taken, timed=True, clock=self.clock)
+                    self.assertFalse(_timed(taken))
 
 
 class PeakTests(unittest.TestCase):
