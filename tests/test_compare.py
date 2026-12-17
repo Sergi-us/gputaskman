@@ -255,5 +255,22 @@ def _times(data):
     return metrics["seconds_above"], metrics["coverage_seconds"]
 
 
+class CompareNonStringProcessTests(unittest.TestCase):
+    def test_compare_handles_nonstring_process_names_and_hosts(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "base.jsonl")
+            cand = os.path.join(d, "cand.jsonl")
+            s0 = snap(0, procs=[proc(1, 101, GiB, host=False), proc(2, "", GiB, host="windows")])
+            s1 = snap(0, procs=[proc(1, {"bad": 1}, 2 * GiB, host=["linux"]), proc(2, "ok", GiB, host="windows")])
+            with open(base, "w", encoding="utf-8") as f:
+                f.write(json.dumps(s0) + "\n")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write(json.dumps(s1) + "\n")
+            data = compare_paths(base, cand)
+            text = to_text(data)
+            self.assertIn("?", text)
+            self.assertIn("W:ok", text)
+
+
 if __name__ == "__main__":
     unittest.main()

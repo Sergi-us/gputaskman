@@ -324,6 +324,31 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("VRAM used peaked at", text)
                 self.assertNotIn(f"{t:.3f} unix ({t:.3f} unix)", text)
 
+    def test_malformed_nonstring_process_fields_and_memory_note_fall_back_safely(self):
+        samples = [
+            snap(0, [proc(["bad-list"], GiB, 10, host={"bad": "dict"}),
+                     proc(123, MiB, 5, host=True),
+                     proc("", MiB, 1, host="windows"),
+                     proc("valid", GiB, 20, host="windows")]),
+            snap(1, [proc("valid", GiB, 30, host="")]),
+        ]
+        samples[0]["memory_note"] = ["not", "a", "string"]
+        samples[1]["memory_note"] = 404
+        result = summarize(samples)
+        text = to_text(result)
+        by = {(p["host"], p["name"]): p for p in result["runs"][0]["processes"]}
+        self.assertIsNone(result["runs"][0]["memory_note"])
+        self.assertIn((None, "?"), by)
+        self.assertEqual(by[(None, "?")]["peak_vram_bytes"], GiB + MiB)
+        self.assertIn(("windows", "?"), by)
+        self.assertEqual(by[("windows", "valid")]["peak_vram_bytes"], GiB)
+        self.assertIn((None, "valid"), by)
+        self.assertIn("W:valid", text)
+
+        # Valid string memory_note still surfaces alongside valid host/name labels.
+        samples[1]["memory_note"] = "shared memory excluded"
+        self.assertEqual(summarize(samples)["runs"][0]["memory_note"], "shared memory excluded")
+
 
 if __name__ == "__main__":
     unittest.main()

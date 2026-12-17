@@ -180,7 +180,11 @@ def _processes(run: list[dict]) -> list[dict]:
         for p in s["processes"]:
             if not isinstance(p, dict):
                 continue
-            key = (p.get("host"), p.get("name") or "?")
+            raw_host = p.get("host")
+            host = raw_host if isinstance(raw_host, str) and raw_host else None
+            raw_name = p.get("name")
+            name = raw_name if isinstance(raw_name, str) and raw_name else "?"
+            key = (host, name)
             keys.add(key)
             if (v := _number(p.get("vram_bytes"))) is not None:
                 v_sample[key] = v_sample.get(key, 0) + v
@@ -204,6 +208,14 @@ def _processes(run: list[dict]) -> list[dict]:
     return out
 
 
+def _memory_note(run: list[dict]) -> str | None:
+    for s in run:
+        note = s.get("memory_note")
+        if isinstance(note, str) and note:
+            return note
+    return None
+
+
 def summarize_run(run: list[dict]) -> dict:
     metrics = {}
     for key, label, kind, read in METRICS:
@@ -220,7 +232,7 @@ def summarize_run(run: list[dict]) -> dict:
     return {"gpu": run[0].get("gpu"), "backend": run[0].get("backend"),
             "start": run[0]["taken"], "end": run[-1]["taken"], "seconds": round(run[-1]["taken"] - run[0]["taken"], 1),
             "samples": len(run), "vram_total": total,
-            "memory_note": next((s["memory_note"] for s in run if s.get("memory_note")), None),
+            "memory_note": _memory_note(run),
             "metrics": metrics, "processes": _processes(run)}
 
 
