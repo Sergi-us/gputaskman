@@ -124,8 +124,8 @@ def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict
     return pairs
 
 
-def _segments(p: dict | None) -> tuple[dict, dict]:
-    sums: dict[str, int] = {}
+def _segments(p: dict | None) -> tuple[dict[str, int | None], dict[str, bool]]:
+    sums: dict[str, int | None] = {}
     exact: dict[str, bool] = {}
     llm_data = _get(p, "llm")
     for s in (llm_data.get("segments") if isinstance(llm_data, dict) else None) or []:
@@ -133,7 +133,9 @@ def _segments(p: dict | None) -> tuple[dict, dict]:
             continue
         k = s.get("kind") or "unknown"
         raw = _finite(s.get("bytes"))
-        sums[k] = sums.get(k, 0) + (int(raw) if raw is not None else 0)
+        total = sums.get(k, 0)
+        # A partial sum would understate this kind's total.
+        sums[k] = total + int(raw) if total is not None and raw is not None else None
         exact[k] = exact.get(k, True) and bool(s.get("exact"))
     return sums, exact
 

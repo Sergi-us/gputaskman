@@ -480,12 +480,49 @@ class LoadAndCliTests(unittest.TestCase):
         self.assertEqual(d["device"]["vram_used"], {"before": None, "after": None, "delta": None})
         self.assertEqual(d["device"]["unattributed"], {"before": None, "after": None, "delta": None})
         seg = d["processes"][0]["runtime"]["segments"]
-        self.assertEqual(seg["weights"]["before"], 0)
-        self.assertEqual(seg["kv"]["before"], 0)
-        self.assertEqual(seg["compute"]["before"], 0)
+        for kind in ("weights", "kv", "compute"):
+            self.assertEqual(seg[kind], {"before": None, "after": None, "delta": None,
+                                         "source": "runtime-reported"})
         self.assertEqual(seg["runtime"]["before"], 512)
         self.assertEqual(d["processes"][0]["runtime"]["n_ctx"], {"before": None, "after": None, "delta": None})
         self.assertIn("gputaskman diff", to_text(d))
+
+    def test_cli_malformed_segment_makes_its_kind_unknown_without_losing_other_kinds(self):
+        before_segments = [
+            {"kind": "weights", "bytes": GiB, "exact": True},
+            {"kind": "weights", "bytes": "bad", "exact": True},
+            {"kind": "kv", "bytes": False, "exact": True},
+            {"kind": "kv", "bytes": GiB, "exact": True},
+            {"kind": "runtime", "bytes": GiB, "exact": False},
+            {"kind": "runtime", "bytes": GiB, "exact": True},
+        ]
+        after_segments = [
+            {"kind": "weights", "bytes": 2 * GiB, "exact": True},
+            {"kind": "kv", "bytes": 0, "exact": True},
+            {"kind": "runtime", "bytes": 3 * GiB, "exact": True},
+        ]
+        before = self.write("before.json", snap([proc(1, "llama", llm={"segments": before_segments})], GiB, GiB),
+                            "utf-8")
+        after = self.write("after.json", snap([proc(1, "llama", llm={"segments": after_segments})], GiB, GiB),
+                           "utf-8")
+        args = ["gputaskman", "diff", before, after]
+        out = io.StringIO()
+        with patch("sys.argv", [*args, "--json"]), contextlib.redirect_stdout(out):
+            main()
+        row, = json.loads(out.getvalue())["processes"]
+        self.assertEqual(row["runtime"]["segments"], {
+            "weights": {"before": None, "after": 2 * GiB, "delta": None, "source": "runtime-reported"},
+            "kv": {"before": None, "after": 0, "delta": None, "source": "runtime-reported"},
+            "runtime": {"before": 2 * GiB, "after": 3 * GiB, "delta": GiB, "source": "estimated"},
+        })
+
+        out = io.StringIO()
+        with patch("sys.argv", args), contextlib.redirect_stdout(out):
+            main()
+        text = out.getvalue()
+        self.assertRegex(text, r"(?m)^  weights +N/A -> +2\.00 GB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  kv +N/A -> +0 MB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  runtime +2\.00 GB -> +3\.00 GB +\+1\.00 GB +estimated$")
 
 
 if __name__ == "__main__":
