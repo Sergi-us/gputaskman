@@ -36,8 +36,9 @@ def load(path: str) -> dict:
 
 
 def change(before, after) -> dict:
-    return {"before": before, "after": after,
-            "delta": after - before if before is not None and after is not None else None}
+    before, after = _finite(before), _finite(after)
+    delta = _finite(after - before) if before is not None and after is not None else None
+    return {"before": before, "after": after, "delta": delta}
 
 
 def _get(d: dict | None, key: str):
@@ -45,8 +46,8 @@ def _get(d: dict | None, key: str):
 
 
 def _unattributed(s: dict):
-    used, attributed = s.get("vram_used"), s.get("attributed")
-    return used - attributed if used is not None and attributed is not None else None
+    used, attributed = _finite(s.get("vram_used")), _finite(s.get("attributed"))
+    return _finite(used - attributed) if used is not None and attributed is not None else None
 
 
 PLACEHOLDER_NAMES = ("?", "(outside this container)", "(unresolved host PID)")  # never pair these by name
@@ -123,12 +124,18 @@ def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict
     return pairs
 
 
-def _segments(p: dict | None) -> tuple[dict, dict]:
-    sums: dict[str, int] = {}
+def _segments(p: dict | None) -> tuple[dict[str, int | None], dict[str, bool]]:
+    sums: dict[str, int | None] = {}
     exact: dict[str, bool] = {}
-    for s in (_get(p, "llm") or {}).get("segments") or []:
+    llm_data = _get(p, "llm")
+    for s in (llm_data.get("segments") if isinstance(llm_data, dict) else None) or []:
+        if not isinstance(s, dict):
+            continue
         k = s.get("kind") or "unknown"
-        sums[k] = sums.get(k, 0) + int(s.get("bytes") or 0)
+        raw = _finite(s.get("bytes"))
+        total = sums.get(k, 0)
+        # A partial sum would understate this kind's total.
+        sums[k] = total + int(raw) if total is not None and raw is not None else None
         exact[k] = exact.get(k, True) and bool(s.get("exact"))
     return sums, exact
 

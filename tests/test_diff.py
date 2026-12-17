@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from gputaskman.cli import main
 from gputaskman.collector import Snapshot
-from gputaskman.diff import diff, load, match, to_text
+from gputaskman.diff import change, diff, load, match, to_text
 from gputaskman.report import to_dict
 from gputaskman.tcc import TccAdapter
 
@@ -449,6 +449,80 @@ class LoadAndCliTests(unittest.TestCase):
         with patch("sys.argv", ["gputaskman", "diff", a, c, "--json"]), contextlib.redirect_stdout(out):
             main()
         self.assertEqual(json.loads(out.getvalue())["adapter_check"], "pci")
+
+    def test_malformed_non_finite_and_bool_counters_are_unknown(self):
+        self.assertEqual(change(1e308, -1e308), {"before": 1e308, "after": -1e308, "delta": None})
+        self.assertEqual(change(True, False), {"before": None, "after": None, "delta": None})
+        before = snap(
+            [
+                proc(
+                    1,
+                    "llama",
+                    vram=float("inf"),
+                    llm={
+                        "n_ctx": True,
+                        "segments": [
+                            "bad-entry",
+                            {"kind": "weights", "bytes": True, "exact": True},
+                            {"kind": "weights", "bytes": "bad", "exact": True},
+                            {"kind": "kv", "bytes": float("inf"), "exact": True},
+                            {"kind": "compute", "bytes": 10**400, "exact": True},
+                            {"kind": "runtime", "bytes": 512, "exact": True},
+                        ],
+                    },
+                )
+            ],
+            used=True,
+            attributed="bad",
+        )
+        after = snap([proc(1, "llama", vram=10**400)], used=float("nan"), attributed=float("inf"))
+        d = diff(before, after)
+        self.assertEqual(d["device"]["vram_used"], {"before": None, "after": None, "delta": None})
+        self.assertEqual(d["device"]["unattributed"], {"before": None, "after": None, "delta": None})
+        seg = d["processes"][0]["runtime"]["segments"]
+        for kind in ("weights", "kv", "compute"):
+            self.assertEqual(seg[kind], {"before": None, "after": None, "delta": None,
+                                         "source": "runtime-reported"})
+        self.assertEqual(seg["runtime"]["before"], 512)
+        self.assertEqual(d["processes"][0]["runtime"]["n_ctx"], {"before": None, "after": None, "delta": None})
+        self.assertIn("gputaskman diff", to_text(d))
+
+    def test_cli_malformed_segment_makes_its_kind_unknown_without_losing_other_kinds(self):
+        before_segments = [
+            {"kind": "weights", "bytes": GiB, "exact": True},
+            {"kind": "weights", "bytes": "bad", "exact": True},
+            {"kind": "kv", "bytes": False, "exact": True},
+            {"kind": "kv", "bytes": GiB, "exact": True},
+            {"kind": "runtime", "bytes": GiB, "exact": False},
+            {"kind": "runtime", "bytes": GiB, "exact": True},
+        ]
+        after_segments = [
+            {"kind": "weights", "bytes": 2 * GiB, "exact": True},
+            {"kind": "kv", "bytes": 0, "exact": True},
+            {"kind": "runtime", "bytes": 3 * GiB, "exact": True},
+        ]
+        before = self.write("before.json", snap([proc(1, "llama", llm={"segments": before_segments})], GiB, GiB),
+                            "utf-8")
+        after = self.write("after.json", snap([proc(1, "llama", llm={"segments": after_segments})], GiB, GiB),
+                           "utf-8")
+        args = ["gputaskman", "diff", before, after]
+        out = io.StringIO()
+        with patch("sys.argv", [*args, "--json"]), contextlib.redirect_stdout(out):
+            main()
+        row, = json.loads(out.getvalue())["processes"]
+        self.assertEqual(row["runtime"]["segments"], {
+            "weights": {"before": None, "after": 2 * GiB, "delta": None, "source": "runtime-reported"},
+            "kv": {"before": None, "after": 0, "delta": None, "source": "runtime-reported"},
+            "runtime": {"before": 2 * GiB, "after": 3 * GiB, "delta": GiB, "source": "estimated"},
+        })
+
+        out = io.StringIO()
+        with patch("sys.argv", args), contextlib.redirect_stdout(out):
+            main()
+        text = out.getvalue()
+        self.assertRegex(text, r"(?m)^  weights +N/A -> +2\.00 GB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  kv +N/A -> +0 MB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  runtime +2\.00 GB -> +3\.00 GB +\+1\.00 GB +estimated$")
 
 
 if __name__ == "__main__":

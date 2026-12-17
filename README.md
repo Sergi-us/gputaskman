@@ -1015,8 +1015,9 @@ model reload often restarts the server under a new PID. A process missing from o
 `not listed`, not zero: it was not running or used too little GPU to be listed. Small numeric
 changes below 16 MB don't make a process appear in the text output on their own. If a measured or
 inferred process memory counter becomes known or unknown, the text shows both readings and `N/A`
-for the change rather than subtracting from zero. `--json` includes all processes and uses `null`
-when a delta can't be calculated.
+for the change rather than subtracting from zero. If any segment of a kind has an invalid byte count,
+that kind's total for the snapshot is unknown, not zero or a partial sum. `--json` includes all processes
+and uses `null` for unknown readings and deltas that can't be calculated.
 
 A PID is not an identity, because both Windows and Linux reuse them. Each process in `--json` carries
 `started_at` (its creation time in Unix seconds, taken from data the monitor already reads). The same
