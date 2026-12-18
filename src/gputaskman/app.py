@@ -22,6 +22,7 @@ from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
 from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
+from .grace import NumaCache
 from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
@@ -424,8 +425,10 @@ class GpuTaskManager(App):
                    list(range(len(ordered_adapters(enumerate_adapters())))) or [0])
         with ExitStack() as stack:
             collectors = []
+            numa_cache = NumaCache()
             for index in indices:
                 collector = Collector(index, scan_budget=Collector.SCAN_BUDGET / len(indices),
+                                      numa_cache=numa_cache,
                                       host=self.host and not (BACKEND == "wsl" and len(indices) > 1))
                 if BACKEND == "wsl" and len(indices) > 1 and self.host:
                     collector.host_status = "off (multi-GPU WSL host matching is not validated; use --gpu N)"

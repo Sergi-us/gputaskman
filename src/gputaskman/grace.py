@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
+from weakref import WeakValueDictionary
 
 import psutil
 
@@ -25,6 +26,27 @@ class NumaResidency:
     hbm_bytes: int | None
     sampled_at: float | None
     reason: str = ""
+
+
+@dataclass
+class NumaScan:
+    """One local process's raw node counts, before selecting an adapter's HBM node."""
+    counts: dict[int, int] | None = None
+    sampled_at: float | None = None
+    reason: str = ""
+    tried_at: float = float("-inf")
+    timeouts: int = 0
+
+    def project(self, topology: C2CTopology, reason: str = "") -> NumaResidency:
+        if self.counts is None:
+            return NumaResidency(None, None, self.sampled_at, reason or self.reason)
+        cpu = {node: self.counts.get(node, 0) for node in topology.cpu_total_bytes}
+        hbm = self.counts.get(topology.hbm_node, 0) if topology.hbm_node is not None else None
+        return NumaResidency(cpu, hbm, self.sampled_at, reason or self.reason)
+
+
+# Only the live ProcDetails own scans. Pruning the last collector's row drops the shared entry.
+NumaCache = WeakValueDictionary[tuple[int, float], NumaScan]
 
 
 def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")) -> C2CTopology:
@@ -105,31 +127,37 @@ def _node_bytes(lines: BinaryIO, deadline: float | None) -> dict[int, int]:
 
 
 def read_residency(pid: int, create_time: float, topology: C2CTopology,
-                   deadline: float | None = None) -> NumaResidency:
+                   deadline: float | None = None, *, scan: NumaScan | None = None) -> NumaResidency:
     """Read one local PID. Never substitute a host PID or add mapped pages to NVML."""
     now = time.time()
     if not topology.cpu_total_bytes:
         return NumaResidency(None, None, now, topology.reason)
     if not create_time:
         return NumaResidency(None, None, now, "Process start time unavailable")
+    if scan is None:
+        scan = NumaScan()
+    scan.tried_at = now
+    reason = ""
     try:
         if deadline is not None and time.perf_counter() >= deadline:
             raise TimeoutError
         with open(f"/proc/{pid}/numa_maps", "rb") as stream:
             counts = _node_bytes(stream, deadline)
-        # ProcInspector checked the start time before the scan. Check it again after the walk.
+        # Keep a complete walk even if the final read or start-time check ran past the deadline.
         if psutil.Process(pid).create_time() != create_time:
-            return NumaResidency(None, None, now, "Process changed during NUMA scan")
-        if deadline is not None and time.perf_counter() >= deadline:
-            raise TimeoutError
+            counts, reason = None, "Process changed during NUMA scan"
     except TimeoutError:
-        return NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
+        scan.tried_at = time.time()
+        scan.timeouts = min(scan.timeouts + 1, 5)
+        if scan.counts is None:
+            scan.sampled_at = None
+        scan.reason = "NUMA scan exceeded the refresh budget. Use --once or --json for an unbudgeted scan"
+        return scan.project(topology)  # Preserve only a previously completed reading.
     except (PermissionError, psutil.AccessDenied):
-        return NumaResidency(None, None, now, "Permission denied reading numa_maps")
+        counts, reason = None, "Permission denied reading numa_maps"
     except (OSError, psutil.Error):
-        return NumaResidency(None, None, now, "Cannot read numa_maps or verify the process")
+        counts, reason = None, "Cannot read numa_maps or verify the process"
     except ValueError:
-        return NumaResidency(None, None, now, "Missing or invalid NUMA page counts or page sizes")
-    cpu = {node: counts.get(node, 0) for node in topology.cpu_total_bytes}
-    hbm = counts.get(topology.hbm_node, 0) if topology.hbm_node is not None else None
-    return NumaResidency(cpu, hbm, now)
+        counts, reason = None, "Missing or invalid NUMA page counts or page sizes"
+    scan.counts, scan.sampled_at, scan.reason, scan.timeouts = counts, now, reason, 0
+    return scan.project(topology)

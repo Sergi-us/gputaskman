@@ -138,6 +138,19 @@ class ResidencyTests(unittest.TestCase):
         self.assertIsNone(r.cpu_bytes)
         self.assertIsNone(r.sampled_at)
         self.assertIn("budget", r.reason)
+        self.assertIn("--once", r.reason)
+
+    def test_completed_walk_survives_late_pid_check(self):
+        ticks = [1.0]
+        with patch.object(grace.time, "perf_counter", side_effect=lambda: ticks[0]), \
+                patch("builtins.open", return_value=io.BytesIO(b"1000 default N0=3 kernelpagesize_kB=64\n")), \
+                patch.object(grace.psutil, "Process") as ps:
+            def late_check():
+                ticks[0] = 4.0
+                return 12
+
+            ps.return_value.create_time.side_effect = late_check
+            self.assertEqual(grace.read_residency(42, 12, ONLINE, deadline=3).cpu_bytes, {0: 3 * 65536})
 
     def test_protected_or_replaced_process(self):
         with patch("builtins.open", side_effect=PermissionError) as read:
@@ -168,16 +181,27 @@ class PlacementCollectorTests(unittest.TestCase):
         adapter = Adapter(KEY, "GPU", VENDOR_NVIDIA, 96 << 30, 0, False)
         self.c = collector.Collector(adapters=[adapter], host=False)
         self.counters.c2c_topology.assert_called_once_with(KEY)
-        self.c.inspector._refresh_ports = Mock()
-        self.c.inspector.needs_scan = Mock(return_value=False)
         self.start = self.enterContext(patch("gputaskman.procinfo._create_time", return_value=12))
-        self.c.inspector._new = lambda pid: ProcDetail(pid, f"client-{pid}", create_time=self.start.return_value)
-        self.reader = self.enterContext(patch.object(collector, "read_residency"))
+        self.prepare(self.c)
+        ps = self.enterContext(patch.object(grace.psutil, "Process"))
+        ps.return_value.create_time.side_effect = lambda: self.start.return_value
+        self.open = self.enterContext(patch.object(grace, "open", create=True))
+        self.open.side_effect = lambda *args: self.pages(1)
+        self.reader = self.enterContext(patch.object(collector, "read_residency", wraps=grace.read_residency))
+
+    def prepare(self, c):
+        c.inspector._refresh_ports = Mock()
+        c.inspector.needs_scan = Mock(return_value=False)
+        c.inspector._new = lambda pid: ProcDetail(pid, f"client-{pid}", create_time=self.start.return_value)
+
+    @staticmethod
+    def pages(cpu, hbm=0):
+        return io.BytesIO(f"1000 default N0={cpu} N1={hbm} N2=2 kernelpagesize_kB=1024\n".encode())
 
     def test_refresh_with_flat_vram_and_pid_reuse(self):
         first = grace.NumaResidency({0: MiB}, 0, 100)
         second = grace.NumaResidency({0: 0}, MiB, 106)
-        self.reader.side_effect = [first, second, first]
+        self.open.side_effect = [self.pages(1), self.pages(0, 1), self.pages(1)]
         with patch.object(collector.time, "time", return_value=100) as clock:
             s = self.c.sample()
             self.assertEqual(s.attributed, 700 * MiB)
@@ -204,42 +228,73 @@ class PlacementCollectorTests(unittest.TestCase):
         self.c.sample()
         self.reader.assert_called_once_with(42, 12, ONLINE, None)
 
+    def test_application_shares_one_walk_but_projects_each_gpus_hbm(self):
+        other = Adapter(KEY + 1, "GPU 2", VENDOR_NVIDIA, 96 << 30, 0, False)
+        self.counters.c2c_topology.return_value = grace.C2CTopology(ONLINE.cpu_total_bytes, 2, "online")
+        self.counters.sample.return_value[0][other.luid] = {42: ProcGpu(dedicated=512 * MiB)}
+        peer = collector.Collector(adapters=[other], host=False, numa_cache=self.c.numa_cache)
+        self.prepare(peer)
+        self.open.side_effect = [self.pages(1, 3), self.pages(4), self.pages(5), self.pages(6), self.pages(7)]
+        with patch.object(collector.time, "time", return_value=100.0):
+            first = self.c.sample().procs[0].numa
+            second = peer.sample().procs[0].numa
+            self.open.assert_called_once_with("/proc/42/numa_maps", "rb")
+            self.assertEqual((first.hbm_bytes, second.hbm_bytes), (3 * MiB, 2 * MiB))
+            self.assertEqual(first.cpu_bytes, second.cpu_bytes)
+            # Neither another application nor an unbudgeted request can inherit this reading.
+            independent = collector.Collector(adapters=[other], host=False)
+            self.prepare(independent)
+            self.assertEqual(independent.sample().procs[0].numa.cpu_bytes, {0: 4 * MiB})
+            peer.scan_budget = None
+            for expected in (5, 6):
+                self.assertEqual(peer.sample().procs[0].numa.cpu_bytes, {0: expected * MiB})
+            self.start.return_value = 99
+            self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: 7 * MiB})
+            self.assertEqual(self.open.call_count, 5)
+
+    def test_outside_deep_set_is_explained_and_gone_processes_are_pruned(self):
+        self.counters.host_procs = {}
+        self.counters.sample.return_value = ({KEY: {pid: ProcGpu(dedicated=(30 - pid) * MiB)
+                                                    for pid in range(1, 27)}}, {})
+        with patch.object(collector.time, "perf_counter", return_value=1.0):
+            last = self.c.sample().procs[-1].numa
+            self.assertIsNone(last.cpu_bytes)
+            self.assertIn("top 25", last.reason)
+            self.assertIn("--json", last.reason)
+            self.assertEqual(self.open.call_count, 25)
+            self.reader.reset_mock()  # Release mocks' references to the scans and process details.
+            self.c.inspector.needs_scan.reset_mock()
+            self.counters.sample.return_value = ({KEY: {}}, {})
+            self.c.sample()
+            self.assertEqual(len(self.c.numa_cache), 0)
+
     def test_timeout_does_not_starve_peers_or_wipe_verified_prior_readings(self):
         self.counters.host_procs = {}
         self.counters.sample.return_value = ({KEY: {
             10: ProcGpu(dedicated=900 * MiB),
             20: ProcGpu(dedicated=800 * MiB),
         }}, {})
-        timed_out = grace.NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
         first_10 = grace.NumaResidency({0: 2 * MiB}, 0, 100.0)
-        first_20 = grace.NumaResidency({0: 4 * MiB}, MiB, 101.0)
-        denied_10 = grace.NumaResidency(None, None, 107.0, "Permission denied reading numa_maps")
-        # Tick 100: PID 10 succeeds, PID 20 times out. Tick 101: PID 10 is cached, PID 20 runs immediately.
-        # Tick 105.8: PID 10 expires (PID 20 is still fresh until 106.0) and times out -> keeps verified first_10.
-        # Tick 105.9: PID 10 retries alone and gets denied_10 -> replaces first_10 immediately.
-        self.reader.side_effect = [first_10, timed_out, first_20, timed_out, denied_10]
+        self.open.side_effect = [self.pages(2), self.pages(4, 1), TimeoutError, self.pages(4, 1),
+                                 PermissionError, self.pages(4, 1)]
         with patch.object(collector.time, "time", return_value=100.0) as clock:
             s0 = {r.pid: r.numa for r in self.c.sample().procs}
             self.assertEqual(s0[10], first_10)
-            self.assertEqual(s0[20], timed_out)
-            clock.return_value = 101.0
-            s1 = {r.pid: r.numa for r in self.c.sample().procs}
-            self.assertEqual(s1[10], first_10)
-            self.assertEqual(s1[20], first_20)
-            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 20])
-            # Budget zero at 105.5s: PID 10 is stale but keeps its verified cached reading instead of flickering.
-            clock.return_value = 105.5
+            clock.return_value = 105.0
             self.c.scan_budget = 0
             s2 = {r.pid: r.numa for r in self.c.sample().procs}
-            self.assertEqual(s2[10], first_10)
-            # Mid-walk timeout at 105.8s also preserves first_10; a real error at 105.9s replaces it.
+            self.assertEqual(s2[10].sampled_at, first_10.sampled_at)
+            self.assertEqual(s2[10].cpu_bytes, first_10.cpu_bytes)
             self.c.scan_budget = collector.Collector.SCAN_BUDGET
             clock.return_value = 105.8
             s3 = {r.pid: r.numa for r in self.c.sample().procs}
-            self.assertEqual(s3[10], first_10)
-            clock.return_value = 105.9
+            self.assertEqual(s3[10].cpu_bytes, first_10.cpu_bytes)
+            self.assertEqual(s3[10].sampled_at, first_10.sampled_at)
+            self.assertIn("budget", s3[10].reason)
+            clock.return_value = 111.0
             s4 = {r.pid: r.numa for r in self.c.sample().procs}
-            self.assertEqual(s4[10], denied_10)
+            self.assertIsNone(s4[10].cpu_bytes)
+            self.assertIn("Permission denied", s4[10].reason)
 
     def test_one_slow_timeout_rotates_behind_unattempted_peers(self):
         self.counters.host_procs = {}
@@ -247,23 +302,45 @@ class PlacementCollectorTests(unittest.TestCase):
             10: ProcGpu(dedicated=900 * MiB),
             20: ProcGpu(dedicated=800 * MiB),
         }}, {})
-        timed_out = grace.NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
         ok_20 = grace.NumaResidency({0: MiB}, 0, 101.0)
         clock_ticks = [0.0]
 
-        def advance_when_10_times_out(pid, create_time, topo, deadline):
-            if pid == 10:
+        def advance_when_10_times_out(name, mode):
+            if name == "/proc/10/numa_maps":
                 clock_ticks[0] += 0.20  # consumes the 0.15s scan budget
-                return timed_out
-            return ok_20
+            return self.pages(1)
 
-        self.reader.side_effect = advance_when_10_times_out
+        self.open.side_effect = advance_when_10_times_out
         with patch.object(collector.time, "time", return_value=100.0) as clock, \
                 patch.object(collector.time, "perf_counter", side_effect=lambda: clock_ticks[0]):
             s0 = {r.pid: r.numa for r in self.c.sample().procs}
-            self.assertEqual(s0[10].reason, "NUMA scan exceeded the refresh budget")
+            self.assertIn("budget", s0[10].reason)
             self.assertEqual(s0[20].reason, "NUMA scan deferred")
             clock.return_value = 101.0
             s1 = {r.pid: r.numa for r in self.c.sample().procs}
             self.assertEqual(s1[20], ok_20)
-            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 10])
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20])
+            clock.return_value = 106.0
+            self.c.sample()  # Both stale. PID 10 consumes this tick, then backs off for ten seconds.
+            clock.return_value = 107.0
+            self.assertEqual(self.c.sample().procs[1].numa.sampled_at, 107.0)
+            for tick in (108.0, 115.0):
+                clock.return_value = tick
+                self.c.sample()
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 10, 20, 20])
+            clock.return_value = 116.0
+            self.c.sample()
+            self.assertEqual(self.reader.call_args.args[0], 10)
+
+    def test_repeated_timeouts_are_capped_and_success_resets_the_retry_gap(self):
+        self.open.side_effect = [TimeoutError] * 6 + [self.pages(1), self.pages(2)]
+        with patch.object(collector.time, "time", return_value=0.0) as clock:
+            for attempt, gap in enumerate((5, 10, 20, 40, 60, 60), 1):
+                self.assertIsNone(self.c.sample().procs[0].numa.sampled_at)
+                clock.return_value += gap - 1
+                self.assertIsNone(self.c.sample().procs[0].numa.sampled_at)
+                self.assertEqual(self.open.call_count, attempt)
+                clock.return_value += 1
+            self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: MiB})
+            clock.return_value += ProcInspector.SCAN_MIN_GAP
+            self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: 2 * MiB})

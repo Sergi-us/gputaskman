@@ -15,7 +15,7 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
-from .grace import C2CTopology, NumaResidency, read_residency
+from .grace import C2CTopology, NumaCache, NumaResidency, NumaScan, read_residency
 from .llm import (SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
                   under_vram_pressure)
 from .vllm_endpoints import EndpointReading
@@ -300,7 +300,7 @@ class Collector:
         return "drm" if self.drm_card is not None else BACKEND
 
     def __init__(self, gpu_index: int = 0, scan_budget: float | None = SCAN_BUDGET, host: bool = True,
-                 adapters: list[Adapter] | None = None) -> None:
+                 adapters: list[Adapter] | None = None, *, numa_cache: NumaCache | None = None) -> None:
         self.adapters = [a for a in (enumerate_adapters() if adapters is None else adapters) if not a.software]
         self.adapter = select_adapter(self.adapters, gpu_index)
         self._windows_driver = (adapter_driver_version(self.adapter.device_instance_id)
@@ -352,6 +352,7 @@ class Collector:
                 self.ascend = AscendCounters(chips=[self.ascend_chip])
                 self.counters.ascend = self.ascend
         self.inspector = ProcInspector()
+        self.numa_cache = numa_cache if numa_cache is not None else NumaCache()
         if self.backend == "nvml" and self.adapter and self.adapter.vendor_id == VENDOR_NVIDIA:
             self.c2c = self.counters.c2c_topology(self.adapter.luid)
         self.prober = ServerProber()
@@ -619,37 +620,7 @@ class Collector:
                                          (d.name.lower().startswith("ollama") and "runner" in d.cmdline)):
                 ollama_runners.append(row)
         if self.c2c is not None:
-            # Pages can move between nodes with no change in the NVML counter.
-            stale: list[ProcRow] = []
-            for row in local_rows:
-                d = row.detail
-                if (d.numa is not None and d.numa.sampled_at is not None
-                        and 0 <= snap.taken - d.numa.sampled_at < ProcInspector.SCAN_MIN_GAP):
-                    row.numa = d.numa
-                elif row.pid in deep_pids:
-                    stale.append(row)
-                elif d.numa is not None and d.numa.cpu_bytes is not None:
-                    row.numa = d.numa
-                else:
-                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
-            # Never-read processes go first, then least-recently-attempted so one slow walk cannot starve peers.
-            stale.sort(key=lambda r: (r.detail.numa is not None and r.detail.numa.cpu_bytes is not None,
-                                      r.detail.numa_tried_at))
-            for row in stale:
-                d = row.detail
-                if deadline is None or time.perf_counter() < deadline:
-                    d.numa_tried_at = snap.taken
-                    reading = read_residency(row.pid, d.create_time, self.c2c, deadline)
-                    if reading.sampled_at is None and d.numa is not None and d.numa.cpu_bytes is not None:
-                        row.numa = d.numa  # budget ran out mid-walk: keep the verified prior reading until next tick
-                    else:
-                        row.numa = reading
-                        if reading.sampled_at is not None:
-                            d.numa = reading
-                elif d.numa is not None and d.numa.cpu_bytes is not None:
-                    row.numa = d.numa
-                else:
-                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
+            self._scan_numa(local_rows, deep_pids, self.c2c, snap.taken, deadline)
         for row in snap.procs:
             if row.host:
                 continue
@@ -710,6 +681,35 @@ class Collector:
 
         self.inspector.prune(set(procs))
         return snap
+
+    def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
+                   now: float, deadline: float | None) -> None:
+        # Placement can change with steady VRAM. A one-shot reading always bypasses the TUI cache.
+        stale = []
+        for row in rows:
+            d = row.detail
+            if deadline is None or not topology.cpu_total_bytes or not d.create_time:
+                row.numa = read_residency(row.pid, d.create_time, topology, deadline)
+                continue
+            key = (row.pid, d.create_time)
+            scan = self.numa_cache.get(key)
+            if scan is None or now < scan.tried_at:  # Also invalidate on clock rollback.
+                scan = self.numa_cache[key] = NumaScan()
+            d.numa_scan = scan
+            gap = min(60, ProcInspector.SCAN_MIN_GAP * 2 ** max(0, scan.timeouts - 1))
+            if now - scan.tried_at < gap:
+                row.numa = scan.project(topology)
+            elif row.pid not in deep_pids:
+                row.numa = scan.project(topology, f"Outside the top {self.DEEP_TOP_N} and below 2% GPU. "
+                                                 "Use --once or --json")
+            else:
+                stale.append((row, scan))
+        # Least recently attempted first, regardless of whether that attempt succeeded.
+        for row, scan in sorted(stale, key=lambda pair: pair[1].tried_at):
+            if time.perf_counter() < deadline:
+                row.numa = read_residency(row.pid, row.detail.create_time, topology, deadline, scan=scan)
+            else:
+                row.numa = scan.project(topology, "NUMA scan deferred")
 
     def _note_drm_cards(self, cards: list, read: bool) -> None:
         """Remember which DRM cards are integrated GPUs, and, when this collector doesn't read DRM processes

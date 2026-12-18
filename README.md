@@ -237,6 +237,14 @@ shows where pages reside but cannot tell which ones the GPU accessed or which ho
 KV cache or experts. Shared pages can appear in several mappings. Mapped HBM can overlap
 NVML's VRAM reading. These counts never increase attributed VRAM or trigger spill warnings.
 
+A contributor checked native Linux arm64 with Pythia-160M on GH200 (R580 and R620),
+GB200 (R595) and GB300 (R620). Touching another 8 GiB of CPU RAM changed the mappings
+while attributed VRAM stayed flat. Only the R620 GH200 exposed HBM as a NUMA node in
+these runs. Binding 256 MiB there changed mapped HBM from zero to 256 MiB while NVML
+still reported 730 MiB for that process. The GB200 check covered two GPUs. Multi-GPU
+systems with visible HBM nodes and models with hundreds of GiB of resident CPU memory
+remain **unvalidated**.
+
 In `--json` and recordings, `c2c.cpu_total_bytes` gives each CPU node's capacity from sysfs.
 `c2c.hbm_status` is `online` when NVML identifies a visible memory-only node for this GPU
 (`hbm_node`), `not_exposed` when no HBM node is visible, or `unknown` when the pairing is
@@ -244,9 +252,11 @@ uncertain. The driver can still report VRAM in all three cases.
 
 Only local process rows have `numa.cpu_bytes` by node and `numa.hbm_bytes` for the selected GPU.
 Zero means a successful scan counted no pages there. An unavailable count is `null`.
-`numa.sampled_at` gives the scan time in Unix seconds, or `null` when no scan completed within the
-refresh budget. Under budget contention, a verified process keeps its last cached placement (marked
-with its `sampled_at` age) while unscanned processes rotate ahead on the next refresh.
+`numa.sampled_at` records the scan time in Unix seconds. A deferred or interrupted scan
+keeps the last verified placement and its age, or shows `null` if none is available.
+The TUI and recorder prioritize the top 25 local rows and rows at or above 2% GPU usage.
+They rotate expired readings by last attempt. Use `--once` or `--json` for all local rows
+without a scan deadline.
 `reason` explains failed or deferred readings. `gputaskman diff` and `gputaskman replay` show
 recorded C2C and per-process NUMA placement separately from measured VRAM. Unresolved host PIDs
 never supply a local `/proc` path. Systems without confirmed C2C omit both sections.
@@ -845,8 +855,8 @@ two Radeon AI PRO R9700 GPUs (driver 32.0.23033.1002) plus an Intel UHD 770, and
 b12966 server split across both Radeons with `--tensor-split 50,50`. Each GPU got its own header,
 and the server had a row with measured VRAM on each Radeon (27.07 and 23.62 GB). Its 25.76 GB of
 weights were compared with the 50.69 GB it held on both, so no "Weights need" note appeared, and the
-inspector's estimated shares were 13.76 and 12.00 GB. Two discrete GPUs on Linux, and two NVIDIA
-GPUs on Windows, are **not yet validated**.
+inspector's estimated shares were 13.76 and 12.00 GB. A single model split across two discrete Linux GPUs or
+two NVIDIA GPUs on Windows is **not yet validated**.
 On Windows, the live TUI checks DXGI adapter topology every five seconds in the existing
 sampling worker (or on the next sample with a longer interval). Removed adapters retain their
 session GPU number with unavailable readings; surviving adapters keep their collectors and
@@ -1417,7 +1427,7 @@ Identification is designed to stay cheap. Unless specified, timings are from one
 | Windows TCC/MCDM discovery (NVML init, device count, one driver-model read per GPU, shutdown) | First call in 15 fresh processes on the same machine, one WDDM GPU: median 37.6 ms, 27.8-43.8 ms. About 15 ms of that is the first `nvmlInit` (it loads `nvml.dll`), which NVML readings pay anyway; the added cost is one extra init-to-shutdown cycle, median 20.7 ms (13.3-30.3 ms). Later calls are cached (about 3 µs). A TCC GPU adds PCI, name and memory reads, which are unmeasured (no TCC hardware here) | Once per process on Windows, including `--list-gpus`; never repeated while running |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Linux C2C detection | Without C2C (RTX 5080, R620): 0.36 ms first call, 0.004 ms median in 30 warm calls. With C2C and sysfs discovery: 1.54–4.04 ms first call, 0.37–1.17 ms warm median (1.38 ms max in 30 reads per system across GH200 9–18 sysfs nodes on R580/R620, GB200 34 nodes on R595, GB300 34 nodes on R620) | Once per native Linux NVIDIA collector |
-| Linux C2C `numa_maps` and PID check | Per-process medians of 0.48–5.90 ms with Pythia-160M split across CPU and GPU, 1.91–5.87 ms with another 8 GiB of touched CPU RAM. Max 23.95 ms across 88 reads (11 per case on GH200 R580 and R620, GB200 R595, GB300 R620) | Cached for 5 s even with steady VRAM. Shares the 150 ms scan budget in the TUI and recordings. Checks between lines discard partial results on timeout, but a kernel read can block. `--once` and `--json` scan all local rows without a deadline. |
+| Linux C2C `numa_maps` and PID check | Per-process medians of 0.48–5.90 ms with Pythia-160M split across CPU and GPU, 1.91–5.87 ms with another 8 GiB of touched CPU RAM. Max 23.95 ms across 88 reads (11 per case on GH200 R580 and R620, GB200 R595, GB300 R620) | Cached for 5 s by PID and start time across GPUs in the TUI. The TUI and recorder share the 150 ms scan budget with process inspection. Partial walks are discarded and retries back off from 5 s to 60 s. A blocking kernel read can overrun the deadline. |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |
 | GGUF header, model-store manifests | ms, cached. A split model's parts are joined once per refresh from cached headers, and the joined model is cached until a part changes: `build_view` takes 0.30-0.39 ms (median) with 2 parts and 2.4-2.8 ms with 16 parts, all mapped (synthetic files, three series of 200 runs; Windows 11, Python 3.13) | Once per file / every 60 s |
 | Local API probes | ms, local only | llama-server `/v1/models` only when its model path changes |
