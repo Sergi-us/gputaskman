@@ -84,10 +84,11 @@ class PidReuseTests(unittest.TestCase):
 
     def test_a_reused_pid_is_gone_and_new_with_or_without_ports(self):
         for ports in ([8080], []):  # name+ports and unique-name fallbacks must not pair them either
-            with self.subTest(ports=ports):
-                before = [proc(42, "llama-server", ports=ports, started=100.0)]
-                after = [proc(42, "llama-server", ports=ports, started=200.0)]
-                self.assertEqual(pairs(before, after), {(None, 42, "new"), (42, None, "gone")})
+            for pid in (42, 10.0):
+                with self.subTest(ports=ports, pid=pid):
+                    before = [proc(pid, "llama-server", ports=ports, started=100.0)]
+                    after = [proc(pid, "llama-server", ports=ports, started=200.0)]
+                    self.assertEqual(pairs(before, after), {(None, pid, "new"), (pid, None, "gone")})
 
     def test_one_lifetime_still_pairs_by_pid_within_the_rounding_tolerance(self):
         for later in (100.0, 101.9, 102.0, 98.0):

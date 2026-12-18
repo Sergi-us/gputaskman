@@ -97,7 +97,8 @@ def _recycled(b: dict, a: dict) -> bool:
     Unknown or malformed start times (older snapshots, protected processes) never conflict. Rows are only
     ever paired within one host, so the PID needs no namespace check here."""
     sb, sa = _started(b), _started(a)
-    pb, pa = _num(b.get("pid")), _num(a.get("pid"))
+    # Equal raw IDs can veto a fallback match, but only integer IDs can establish one.
+    pb, pa = b.get("pid"), a.get("pid")
     return (pb is not None and pb == pa and sb is not None and sa is not None
             and abs(sb - sa) > SAME_PROCESS_SECS)
 
