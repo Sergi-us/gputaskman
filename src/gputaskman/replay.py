@@ -23,6 +23,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import DataTable, Footer, Static
 
+from . import diff
 from .dxgi import VENDORS
 from .llm import gb
 from .nvml import format_metric
@@ -828,10 +829,12 @@ def _gpu_heading(snapshot: dict) -> str:
     if isinstance(luid, int) and not isinstance(luid, bool):
         parts.append(f"LUID 0x{luid & 0xffffffffffffffff:016x}")
     pci = device.get("pci_bus") if isinstance(device.get("pci_bus"), str) else ""
-    if not pci and isinstance(adapter.get("pci_address"), list) and len(adapter["pci_address"]) == 3:
-        bus, dev, function = adapter["pci_address"]
-        if all(isinstance(part, int) and not isinstance(part, bool) for part in (bus, dev, function)):
-            pci = f"{bus:02x}:{dev:02x}.{function:x}"
+    if not pci:
+        identity = diff.adapter_identity(snapshot)
+        if "pci" in identity:
+            bus, dev, function = identity["pci"]
+            domain = identity.get("pci_domain")
+            pci = (f"{domain:08x}:" if domain else "") + f"{bus:02x}:{dev:02x}.{function:x}"
     if pci:
         parts.append("PCI " + _plain(pci))
     if isinstance(snapshot.get("driver"), str) and snapshot["driver"]:
