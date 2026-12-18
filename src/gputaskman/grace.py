@@ -36,6 +36,7 @@ class NumaScan:
     reason: str = ""
     tried_at: float = float("-inf")
     timeouts: int = 0
+    deferred: bool = False  # interrupted after another walk used part of this refresh
 
     def project(self, topology: C2CTopology, reason: str = "") -> NumaResidency:
         if self.counts is None:
@@ -127,7 +128,8 @@ def _node_bytes(lines: BinaryIO, deadline: float | None) -> dict[int, int]:
 
 
 def read_residency(pid: int, create_time: float, topology: C2CTopology,
-                   deadline: float | None = None, *, scan: NumaScan | None = None) -> NumaResidency:
+                   deadline: float | None = None, *, scan: NumaScan | None = None,
+                   first_walk: bool = True) -> NumaResidency:
     """Read one local PID. Never substitute a host PID or add mapped pages to NVML."""
     now = time.time()
     if not topology.cpu_total_bytes:
@@ -136,19 +138,25 @@ def read_residency(pid: int, create_time: float, topology: C2CTopology,
         return NumaResidency(None, None, now, "Process start time unavailable")
     if scan is None:
         scan = NumaScan()
-    scan.tried_at = now
+    if deadline is not None and time.perf_counter() >= deadline:
+        return scan.project(topology, "NUMA scan deferred")
+    scan.deferred = False
     reason = ""
     try:
-        if deadline is not None and time.perf_counter() >= deadline:
-            raise TimeoutError
         with open(f"/proc/{pid}/numa_maps", "rb") as stream:
             counts = _node_bytes(stream, deadline)
         # Keep a complete walk even if the final read or start-time check ran past the deadline.
         if psutil.Process(pid).create_time() != create_time:
             counts, reason = None, "Process changed during NUMA scan"
     except TimeoutError:
+        if not first_walk:
+            # Try this PID first next time before charging it for a full turn.
+            scan.deferred = True
+            return scan.project(topology, "NUMA scan deferred")
         scan.tried_at = time.time()
         scan.timeouts = min(scan.timeouts + 1, 5)
+        if scan.timeouts == 5:
+            scan.counts = None  # A formerly small process may never fit the budget again.
         if scan.counts is None:
             scan.sampled_at = None
         scan.reason = "NUMA scan exceeded the refresh budget. Use --once or --json for an unbudgeted scan"
@@ -159,5 +167,6 @@ def read_residency(pid: int, create_time: float, topology: C2CTopology,
         counts, reason = None, "Cannot read numa_maps or verify the process"
     except ValueError:
         counts, reason = None, "Missing or invalid NUMA page counts or page sizes"
+    scan.tried_at = now
     scan.counts, scan.sampled_at, scan.reason, scan.timeouts = counts, now, reason, 0
     return scan.project(topology)

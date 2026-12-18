@@ -704,10 +704,12 @@ class Collector:
                                                  "Use --once or --json")
             else:
                 stale.append((row, scan))
-        # Least recently attempted first, regardless of whether that attempt succeeded.
-        for row, scan in sorted(stale, key=lambda pair: pair[1].tried_at):
+        # A walk cut short by a peer gets first turn. Otherwise rotate by last attempt.
+        stale.sort(key=lambda pair: (not pair[1].deferred, pair[1].tried_at))
+        for index, (row, scan) in enumerate(stale):
             if time.perf_counter() < deadline:
-                row.numa = read_residency(row.pid, row.detail.create_time, topology, deadline, scan=scan)
+                row.numa = read_residency(row.pid, row.detail.create_time, topology, deadline,
+                                          scan=scan, first_walk=index == 0)
             else:
                 row.numa = scan.project(topology, "NUMA scan deferred")
 

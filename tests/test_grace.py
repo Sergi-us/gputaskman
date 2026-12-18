@@ -344,3 +344,70 @@ class PlacementCollectorTests(unittest.TestCase):
             self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: MiB})
             clock.return_value += ProcInspector.SCAN_MIN_GAP
             self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: 2 * MiB})
+
+    def test_partial_second_walk_gets_first_turn_without_backoff_or_partial_counts(self):
+        self.c.scan_budget = 0.075
+        self.counters.host_procs = {}
+        procs = {10: ProcGpu(dedicated=900 * MiB), 20: ProcGpu(dedicated=800 * MiB)}
+        self.counters.sample.return_value = ({KEY: procs}, {})
+        ticks = [0.0]
+
+        class TwoLines(io.BytesIO):
+            def __next__(self):
+                line = super().__next__()
+                ticks[0] += 0.020  # Each walk takes 40 ms. Only one fits in 75 ms.
+                return line
+
+        self.open.side_effect = lambda *args: TwoLines(self.pages(1).getvalue() * 2)
+        with patch.object(collector.time, "time", return_value=100.0) as clock, \
+                patch.object(collector.time, "perf_counter", side_effect=lambda: ticks[0]):
+            first, second = self.c.sample().procs
+            self.assertEqual(first.numa.cpu_bytes, {0: 2 * MiB})
+            self.assertIsNone(second.numa.cpu_bytes)
+            self.assertEqual(second.numa.reason, "NUMA scan deferred")
+            self.assertEqual(second.detail.numa_scan.timeouts, 0)
+            # A new, higher-VRAM process must not take the interrupted row's next turn.
+            procs[5] = ProcGpu(dedicated=950 * MiB)
+            clock.return_value = 101.0
+            rows = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(rows[20].cpu_bytes, {0: 2 * MiB})
+            self.assertEqual(rows[5].reason, "NUMA scan deferred")
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 20, 5])
+
+    def test_two_oversize_walks_each_back_off_on_their_own_turn(self):
+        self.counters.host_procs = {}
+        self.counters.sample.return_value = ({KEY: {10: ProcGpu(dedicated=900 * MiB),
+                                                    20: ProcGpu(dedicated=800 * MiB)}}, {})
+        ticks = [0.0]
+
+        def too_slow(*args):
+            ticks[0] += 0.2
+            return self.pages(1)
+
+        self.open.side_effect = too_slow
+        with patch.object(collector.time, "time") as clock, \
+                patch.object(collector.time, "perf_counter", side_effect=lambda: ticks[0]):
+            for tick in (100, 101, 102, 105, 106, 107, 114):
+                clock.return_value = tick
+                rows = self.c.sample().procs
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 10, 20])
+            self.assertEqual([r.detail.numa_scan.timeouts for r in rows], [2, 2])
+
+    def test_fifth_full_timeout_expires_last_verified_sample(self):
+        self.open.side_effect = [self.pages(2, 1)] + [TimeoutError] * 5 + [self.pages(3)]
+        with patch.object(collector.time, "time", return_value=100.0) as clock:
+            original = self.c.sample().procs[0].numa
+            for tick in (105, 110, 120, 140):
+                clock.return_value = tick
+                cached = self.c.sample().procs[0].numa
+                self.assertEqual(cached.sampled_at, 100.0)
+                self.assertEqual(cached.cpu_bytes, {0: 2 * MiB})
+            clock.return_value = 180
+            expired = self.c.sample().procs[0].numa
+            self.assertIsNone(expired.cpu_bytes)
+            self.assertIsNone(expired.hbm_bytes)
+            self.assertIsNone(expired.sampled_at)
+            self.assertIn("budget", expired.reason)
+            self.assertEqual(original.hbm_bytes, MiB)
+            clock.return_value = 240
+            self.assertEqual(self.c.sample().procs[0].numa.cpu_bytes, {0: 3 * MiB})
