@@ -25,7 +25,8 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
-from .procinfo import SECRET_FLAGS, VLLM_PIPELINE_NOTE, MappedModel, ProcDetail, file_key, make_model, target_path
+from .procinfo import (SECRET_FLAGS, VLLM_PIPELINE_NOTE, MappedModel, ProcDetail, VllmRole, file_key,
+                       make_model, target_path)
 
 MiB = 1 << 20
 KV_TYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 34 / 32, "q4_0": 18 / 32, "q4_1": 20 / 32,
@@ -1319,9 +1320,9 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
     that is not measured, so what the process holds there is unknown.
     `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
-    # A pipeline worker may inherit the launcher's arguments. Keep independent model files,
-    # but don't interpret those arguments or a log as this worker's llama.cpp configuration.
-    if d.vllm_pipeline_worker:
+    role = d.vllm_role
+    # Workers can inherit the launcher's arguments. They aren't worker-local llama.cpp settings.
+    if role.is_worker:
         flags, log_path = {}, None
     else:
         flags = parse_flags(d.cmdline)
@@ -1350,9 +1351,9 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local API reports loaded model IDs from this process's own listener, "
                        "not per-model GPU placement, weights or KV-cache bytes. "
                        "The loaded list can include CPU and NPU models.")
-    elif d.vllm_pipeline_worker and not server:
+    elif role is VllmRole.PIPELINE_WORKER and not server:
         v.notes.append(VLLM_PIPELINE_NOTE)
-    elif d.vllm_role and not server:
+    elif role is not VllmRole.NONE and not server:
         v.notes.append("vLLM process signature only; no unambiguous local API association was established.")
     elif d.foundry_local and not server:
         v.notes.append("Foundry Local daemon signature only; no unambiguous loaded-model API report is available.")
@@ -1411,11 +1412,11 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.log_source = log_path if v.log else None
 
     main = next((g for g in v.models if g.kind == "LLM" and g.n_layers), None)  # only causal LLMs grow a KV cache
-    if d.vllm_role == "server" or (server and server.kind == "vllm" and not d.vllm_role):
+    if role is VllmRole.SERVER or (role is VllmRole.NONE and server and server.kind == "vllm"):
         v.offload = parse_vllm_offload(d.cmdline, source="process")
-    elif d.vllm_role == "worker" and parent_cmdline:
+    elif role is VllmRole.WORKER and parent_cmdline:
         v.offload = parse_vllm_offload(parent_cmdline, source="parent")
-    elif not d.vllm_pipeline_worker and not d.vllm_role and not (server and server.kind == "vllm"):
+    elif role is VllmRole.NONE:
         v.offload = parse_llama_offload(d.cmdline, total_layers=main.n_layers if main and main.n_layers else None)
     if v.offload and v.offload.runtime == "vllm":
         if v.offload.source == "parent":
