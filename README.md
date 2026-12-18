@@ -816,8 +816,9 @@ two Radeon AI PRO R9700 GPUs (driver 32.0.23033.1002) plus an Intel UHD 770, and
 b12966 server split across both Radeons with `--tensor-split 50,50`. Each GPU got its own header,
 and the server had a row with measured VRAM on each Radeon (27.07 and 23.62 GB). Its 25.76 GB of
 weights were compared with the 50.69 GB it held on both, so no "Weights need" note appeared, and the
-inspector's estimated shares were 13.76 and 12.00 GB. A single model split across two discrete Linux GPUs or
-two NVIDIA GPUs on Windows is **not yet validated**.
+inspector's estimated shares were 13.76 and 12.00 GB. Outside the specific checks documented here,
+two discrete GPUs on Linux and two NVIDIA GPUs on Windows remain **unvalidated**.
+That includes splitting a single model across either pair.
 On Windows, the live TUI checks DXGI adapter topology every five seconds in the existing
 sampling worker (or on the next sample with a longer interval). Removed adapters retain their
 session GPU number with unavailable readings; surviving adapters keep their collectors and
@@ -909,8 +910,8 @@ usage, charged `Local Usage` and `Non Local Usage`, commit and per-process engin
 available. NVML still supplies device telemetry. If any instance of a process or adapter
 memory counter is invalid, its sum stays unknown. Other counters remain independent.
 If PDH lacks adapter VRAM, the device's NVML reading can supply it. If no unique LUID or no matching
-PDH sample is available, the NVML-only path above applies. During a refresh, an incomplete
-KMT query keeps the last verified LUID for that PCI address until discovery succeeds again.
+PDH sample is available, the NVML-only path above applies. A partial KMT lookup keeps unique
+matches. If a refresh cannot query a device, it keeps that device's last verified LUID.
 
 Windows JSON separates `adapter.pci_domain` from `adapter.pci_address` (bus, device, function) for
 both display and compute adapters with a known PCI location. Some systems put the domain above the

@@ -139,7 +139,8 @@ class HostSample:
     names: dict[int, str] = field(default_factory=dict)  # {host pid: process name without .exe}
     # {host luid: {host pid: [Local Usage per instance]}}. vmwp.exe has one instance per guest GPU context
     # (roughly one per Linux process using the GPU), all with the same name: sizes without owners.
-    contexts: dict[int, dict[int, list[float]]] = field(default_factory=dict)
+    # None marks an invalid Local Usage instance. An absent PID has no contexts on this adapter.
+    contexts: dict[int, dict[int, list[float] | None]] = field(default_factory=dict)
 
 
 def parse_line(line: str, now: float | None = None) -> HostSample | None:
@@ -206,8 +207,10 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
         except ValueError:
             continue
     sample.procs, sample.adapters = dict(procs), dict(adapters)
-    sample.contexts = {luid: {pid: values for pid, values in per.items() if "dedicated" in procs[luid][pid].available}
-                       for luid, per in contexts.items()}
+    sample.contexts = {
+        luid: {pid: values if "dedicated" in procs[luid][pid].available else None for pid, values in per.items()}
+        for luid, per in contexts.items()
+    }
     return sample
 
 
@@ -426,7 +429,7 @@ class ContextTracker:
         except OSError:
             pass
 
-    def update(self, luid: int, contexts: list[float], holders: list[tuple[object, float]],
+    def update(self, luid: int, contexts: list[float] | None, holders: list[tuple[object, float]],
                now: float | None = None) -> tuple[dict[object, ContextGuess], str]:
         """contexts: vmwp.exe sizes, newest first. holders: (pid, start time) of every Linux process in this
         distro with /dev/dxg open, this monitor included. Returns ({pid: guess}, reason)."""
@@ -434,7 +437,7 @@ class ContextTracker:
         if luid != self.luid:
             self.luid, self.cached_foreign = luid, []
             self._reset()
-        if not contexts and holders:
+        if contexts is None:
             # An incomplete VM reading is a gap. Otherwise all returning contexts look foreign.
             self._reset()
             return {}, "Windows VM Local Usage is unavailable"

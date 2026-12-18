@@ -820,7 +820,7 @@ class Collector:
         snap.procs.sort(key=lambda r: -(r.gpu.shown_vram or 0))
         snap.procs = host_rows[:at] + snap.procs + host_rows[at:]
 
-    def _attribute(self, snap: Snapshot, luid: int, contexts: list[float]) -> None:
+    def _attribute(self, snap: Snapshot, luid: int, contexts: list[float] | None) -> None:
         linux = [r for r in snap.procs if not r.host and not r.gpu.attributed]
         # This monitor holds a (0-byte) context too through NVML; AMD SMI only holds one if /dev/dxg stays open.
         holders = [(r.pid, r.detail.create_time) for r in linux]

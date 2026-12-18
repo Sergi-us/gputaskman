@@ -148,7 +148,7 @@ class TccTestCase(unittest.TestCase):
     def setUp(self):
         self.api = FakeNvml()
         self.luids = {}
-        kmt = patch.object(tcc_mod, "compute_luids", return_value=self.luids)
+        kmt = patch.object(tcc_mod, "compute_luids", return_value=(self.luids, False))
         kmt.start()
         self.addCleanup(kmt.stop)
         for target, value in (("gputaskman.nvml.N", self.api), ("gputaskman.nvml._unsafe", False),
@@ -219,6 +219,19 @@ class DiscoveryTests(TccTestCase):
         (ambiguous,) = tcc_adapters([])
         self.assertFalse(ambiguous.has_pdh_luid)
         self.assertEqual(self.counters(ambiguous)[0].sample(), ({}, {}))
+
+    def test_incomplete_kmt_scan_marks_only_missing_identities_unavailable(self):
+        self.api.devices = [device(bus, model=2) for bus in (1, 2, 3)]
+        self.luids.update({(0, (1, 0, 0)): 17, (0, (2, 0, 0)): None})
+        with patch.object(tcc_mod, "compute_luids", return_value=(self.luids, True)):
+            matched, ambiguous, missing = tcc_adapters([])
+        self.assertEqual(matched.luid, 17)
+        self.assertFalse(matched.kmt_unavailable)
+        self.assertFalse(ambiguous.has_pdh_luid)
+        self.assertFalse(ambiguous.kmt_unavailable)
+        self.assertIn("No unique", ambiguous.identity_status)
+        self.assertFalse(missing.has_pdh_luid)
+        self.assertTrue(missing.kmt_unavailable)
 
     def test_a_gpu_dxgi_lists_is_never_added_again(self):
         self.api.devices = [device(0x0A), device(0x0B)]
@@ -912,7 +925,7 @@ class RecoveryTests(TccTestCase):
         self.assertFalse(nvml_mod._unsafe)  # replacing a synthetic key does not signal driver loss
 
     def test_initial_kmt_failure_allows_nvml_and_later_pdh(self):
-        with patch.object(tcc_mod, "compute_luids", return_value=None):
+        with patch.object(tcc_mod, "compute_luids", return_value=({}, True)):
             live = self.mcdm_live()
         first = live.slots[1].adapter
         self.assertFalse(first.has_pdh_luid)
@@ -926,7 +939,8 @@ class RecoveryTests(TccTestCase):
         self.luids[key] = 17
         live = self.mcdm_live()
         original = live.slots[1].collector
-        with patch.object(tcc_mod, "compute_luids", return_value=None):
+        partial = {(4, (6, 0, 0)): 11}
+        with patch.object(tcc_mod, "compute_luids", return_value=(partial, True)):
             snap = live.sample(now=live.next_discovery)[1]
         self.assertEqual(snap.adapter.luid, 17)
         self.assertIn("retaining last known LUID", snap.counter_status)
@@ -949,7 +963,7 @@ class RecoveryTests(TccTestCase):
         self.luids[(9, (6, 0, 0))] = 17
         live = self.mcdm_live()
         live.discover = lambda **kwargs: tcc_adapters([])
-        with patch.object(tcc_mod, "compute_luids", return_value=None):
+        with patch.object(tcc_mod, "compute_luids", return_value=({}, True)):
             self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 17)
         self.assertTrue(nvml_mod._unsafe)
 

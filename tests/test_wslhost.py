@@ -602,6 +602,24 @@ class HostRowTests(unittest.TestCase):
                      if row.lstrip().startswith("W:")}
         self.assertEqual(text_rows["W:42"][-4:], ["n/a", "N/A", "N/A", "15"])
 
+    def test_empty_vm_contexts_keep_waiting_holders_for_the_next_match(self):
+        vm = f"pid_42_{LUID}"
+        sample = parse_line(line([
+            ["dedicated usage", LUID, 3 * GiB], ["non local usage", vm, 32 * MiB],
+        ], {"42": "vmwp"}))
+        c = self.collector(FakeStream(sample))
+        idle = self.snap()
+        idle.procs.clear()  # Only the monitor holds /dev/dxg.
+        c._add_host_rows(idle)
+        self.assertIn("without a VM context", idle.wsl_split)
+        c.host.sample = parse_line(line([
+            ["dedicated usage", LUID, 3 * GiB], ["local usage", vm, 3 * GiB],
+        ], {"42": "vmwp"}))
+        busy = self.snap()  # A new Linux process and one new VM context.
+        c._add_host_rows(busy)
+        child = next(row for row in busy.procs if not row.host)
+        self.assertEqual((child.gpu.inferred, child.gpu.inferred_by), (3 * GiB, "consistent"))
+
     def test_incomplete_vm_memory_cannot_supply_context_guesses_or_partial_totals(self):
         vm = f"pid_42_{LUID}"
         sample = parse_line(line([
@@ -613,10 +631,11 @@ class HostRowTests(unittest.TestCase):
             ["total committed", vm, GiB], ["total committed", vm, None],
         ], {"42": "vmwp"}))
         self.assertEqual(sample.adapters[RTX], AdapterGpu(dedicated=3 * GiB))
-        self.assertEqual(sample.contexts[RTX], {43: [0]})
+        self.assertEqual(sample.contexts[RTX], {42: None, 43: [0]})
         snap = self.snap()
         c = self.collector(FakeStream(sample))
         c._add_host_rows(snap)
+        self.assertIn("Windows VM Local Usage is unavailable", snap.wsl_split)
         data = to_dict(snap)
         self.assertIsNone(data["attributed"])
         vm_row, linux = data["processes"]

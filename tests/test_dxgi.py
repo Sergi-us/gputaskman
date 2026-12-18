@@ -158,9 +158,9 @@ class ComputeAdapterTests(unittest.TestCase):
         def query(ptr):
             q = ptr._obj
             _, compute, bus = entries[q.handle - 1]
-            if q.handle == fail:
+            if q.handle == fail and fail_kind is None:
                 raise OSError()
-            if q.kind == fail_kind:
+            if q.handle == fail and q.kind == fail_kind:
                 return 1
             if q.kind == 15:
                 ctypes.c_uint.from_address(q.data).value = int(compute) << 11
@@ -177,19 +177,27 @@ class ComputeAdapterTests(unittest.TestCase):
         return result
 
     def test_compute_only_and_unique_in_both_directions(self):
-        result = self.probe([(1, False, 0x401), (2, True, 0x906), (3, True, 6),
-                             (4, True, 6), (5, True, 7), (5, True, 8)])
-        self.assertEqual(result, {(9, (6, 0, 0)): 0xffffffff00000002})
+        result, incomplete = self.probe([(1, False, 0x401), (2, True, 0x906), (3, True, 6),
+                                         (4, True, 6), (5, True, 7), (5, True, 8)])
+        self.assertFalse(incomplete)
+        self.assertEqual(result, {(9, (6, 0, 0)): 0xffffffff00000002,
+                                  (0, (6, 0, 0)): None, (0, (7, 0, 0)): None, (0, (8, 0, 0)): None})
 
-    def test_missing_api_or_failed_query_releases_all_handles(self):
+    def test_partial_query_keeps_other_matches_and_releases_all_handles(self):
+        entries = [(1, True, 0x401), (2, True, 0x906)]
+        for kind in (None, 15, 6):
+            with self.subTest(kind=kind):
+                result = self.probe(entries, fail=1, fail_kind=kind)
+                self.assertEqual(result, ({(9, (6, 0, 0)): 0xffffffff00000002}, True))
+        # A failed address query does not make a duplicate LUID unique.
+        entries[0] = (2, True, 0x401)
+        self.assertEqual(self.probe(entries, fail=1, fail_kind=6), ({(9, (6, 0, 0)): None}, True))
+
+    def test_missing_api_is_distinct_from_a_successful_empty_scan(self):
         with patch.object(ctypes, "WinDLL", return_value=object(), create=True):
-            self.assertIsNone(dxgi.compute_luids())
-        entries = [(1, True, 0x906), (2, False, 6)]
-        self.assertIsNone(self.probe(entries, fail=1))
-        self.assertIsNone(self.probe(entries, fail_kind=15))
-        self.assertIsNone(self.probe(entries, fail_kind=6))
-        self.assertEqual(self.probe([]), {})
-        self.assertEqual(self.probe([(2, False, 6)]), {})  # successful, no compute GPUs
+            self.assertEqual(dxgi.compute_luids(), ({}, True))
+        self.assertEqual(self.probe([]), ({}, False))
+        self.assertEqual(self.probe([(2, False, 6)]), ({}, False))
 
 
 class AdapterIdentityTests(unittest.TestCase):

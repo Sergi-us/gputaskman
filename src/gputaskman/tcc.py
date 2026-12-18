@@ -160,7 +160,7 @@ def tcc_adapters(listed: list[Adapter]) -> list[Adapter]:
         found = list(_found)
     seen = {a.pci_location for a in listed}
     missing = [a for a in found if a.pci_location not in seen]
-    luids = compute_luids() if any(a.driver_model == "MCDM" for a in missing) else {}
+    luids, incomplete = compute_luids() if any(a.driver_model == "MCDM" for a in missing) else ({}, False)
     out = []
     for a in missing:
         pci = a.pci_location
@@ -169,7 +169,7 @@ def tcc_adapters(listed: list[Adapter]) -> list[Adapter]:
         seen.add(pci)
         if a.driver_model == "MCDM":
             a = copy(a)  # never mutate the cached NVML discovery or an active collector
-            if luids is None:
+            if incomplete and pci not in luids:
                 a.kmt_unavailable = True
                 a.identity_status = "Windows compute-only adapter discovery unavailable; using NVML."
                 out.append(a)

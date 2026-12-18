@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from collections import Counter
 from ctypes import wintypes
 from dataclasses import dataclass
 
@@ -243,46 +244,55 @@ def _query_address(gdi, handle: int) -> tuple[int, int, int] | None:
     return address.bus, address.device, address.function
 
 
-def compute_luids() -> dict[tuple[int, tuple[int, int, int]], int] | None:
-    """Unique compute-only PCI locations and LUIDs, or None if a probe failed."""
+def compute_luids() -> tuple[dict[tuple[int, tuple[int, int, int]], int | None], bool]:
+    """Compute-only PCI locations and whether the scan was incomplete. None marks an ambiguous match."""
     if ctypes.sizeof(ctypes.c_void_p) != 8:
-        return None  # the 32-bit KMT ABI pads pointers differently
+        return {}, True  # the 32-bit KMT ABI pads pointers differently
     try:
         gdi = ctypes.WinDLL("gdi32")
         enum, close = gdi.D3DKMTEnumAdapters3, gdi.D3DKMTCloseAdapter
         request = _EnumAdapters3(1)  # D3DKMT_ENUMADAPTERS_FILTER.IncludeComputeOnly
         if enum(ctypes.byref(request)) or request.count > 256:
-            return None
+            return {}, True
         if not request.count:
-            return {}
+            return {}, False
         entries = (_AdapterInfo * request.count)()
         request.adapters = entries
         if enum(ctypes.byref(request)):
-            return None
+            return {}, True
         found = []
+        luids = Counter()
+        incomplete = False
         try:
             if request.count > len(entries):
-                return None
+                return {}, True
             for entry in entries[:request.count]:
+                luid = ((entry.luid.HighPart & 0xffffffff) << 32) | entry.luid.LowPart
+                luids[luid] += 1  # even a failed address query can expose a duplicate LUID
                 flags = wintypes.UINT()
                 query = _QueryAdapter(entry.handle, 15, ctypes.addressof(flags), ctypes.sizeof(flags))
-                if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)):
-                    return None
-                if not flags.value & (1 << 11):
-                    continue  # KMTQAITYPE_ADAPTERTYPE.ComputeOnly
-                address = _query_address(gdi, entry.handle)
-                luid = ((entry.luid.HighPart & 0xffffffff) << 32) | entry.luid.LowPart
+                try:
+                    if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)):
+                        incomplete = True
+                        continue
+                    if not flags.value & (1 << 11):
+                        continue  # KMTQAITYPE_ADAPTERTYPE.ComputeOnly
+                    address = _query_address(gdi, entry.handle)
+                except (OSError, AttributeError):
+                    address = None
                 if address is None or not luid:
-                    return None
-                found.append((split_pci(address), luid))
+                    incomplete = True
+                if address is not None:
+                    found.append((split_pci(address), luid))
         finally:
             for entry in entries[:request.count]:
                 if entry.handle:
                     close(ctypes.byref(wintypes.UINT(entry.handle)))
-        return {pci: luid for pci, luid in found
-                if sum(p == pci or key == luid for p, key in found) == 1}
+        locations = Counter(pci for pci, _ in found)
+        matches = {pci: luid if locations[pci] == luids[luid] == 1 else None for pci, luid in found if luid}
+        return matches, incomplete
     except (OSError, AttributeError):
-        return None
+        return {}, True
 
 
 def adapter_pci_address(luid: int) -> tuple[int, int, int] | None:

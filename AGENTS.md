@@ -180,7 +180,7 @@ VRAM matching `nvidia-smi`), Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fix
 allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount), and
 Windows 11 with two Radeon AI PRO R9700 GPUs (WDDM; one llama-server split across both had a row
 with measured VRAM on each GPU).
-Hardware validation is still needed for a model split across two discrete Linux GPUs or two NVIDIA
-GPUs on Windows, Intel `xe` and Arc cards
-without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
+Beyond the specific checks above, two discrete GPUs on Linux and two NVIDIA GPUs on Windows
+remain unvalidated, including a single model split across both GPUs.
+Hardware validation is also needed for Intel `xe` and Arc cards without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
 README.
