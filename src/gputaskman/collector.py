@@ -652,13 +652,18 @@ class Collector:
                 row.handy = inspect_handy(row.detail.create_time)
             if not _llm_wanted(row, snap.shared_is_spill):
                 continue
+            pipeline_worker = row.detail.vllm_pipeline_worker
+            if pipeline_worker and not row.detail.has_model_evidence:
+                continue  # A pipeline rank alone labels the row without enabling model or log discovery.
             ports = self.inspector.exclusive_ports(row.pid)
             foundry = row.detail.foundry_local
             key = None if foundry else api_key(row.detail.cmdline)
             vllm = bool(row.detail.vllm_role)
             kind = "foundry-local" if foundry else "vllm" if vllm else None
             own_origin = ("process", row.pid, row.detail.create_time)
-            if foundry:
+            if pipeline_worker:
+                ports, parent_ports = [], []  # Even with mapped files, skip generic API probes.
+            elif foundry:
                 parent_ports = []
                 if (not row.detail.create_time or len(ports) != 1
                         or set(ports) != set(row.detail.ports)):

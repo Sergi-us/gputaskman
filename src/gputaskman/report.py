@@ -11,6 +11,7 @@ from .llm import (LOG_HISTORY_LABEL, gb, log_buffer_text, offload_dict, offload_
                   server_gauge_text, vllm_rate_text)
 from .nvml import format_metric
 from .pdh import ProcGpu
+from .procinfo import VLLM_PIPELINE_NOTE
 from .tcc import TccAdapter
 
 
@@ -228,6 +229,8 @@ def to_dict(s: Snapshot) -> dict:
             item["mlx_model"] = p.detail.mlx_arg
         if p.detail.torch_arg:
             item["torch_model"] = p.detail.torch_arg
+        if not p.llm and p.detail.vllm_pipeline_worker:
+            item["vllm_note"] = VLLM_PIPELINE_NOTE
         if p.handy:
             item["handy"] = dataclasses.asdict(p.handy)
         if p.llm:
@@ -388,9 +391,11 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         if not p.llm:
             path_args = [m for m in p.detail.models if "path-arg" in m.sources]
             labels = p.detail.launch_labels()
-            if path_args or labels:
+            if path_args or labels or p.detail.vllm_pipeline_worker:
                 out.append("")
                 out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+                if p.detail.vllm_pipeline_worker:
+                    out.append(f"   {VLLM_PIPELINE_NOTE}")
                 for m in path_args:
                     out.append(f"   file: {m.store_name or m.path}  ({gb(m.size)})  evidence: {m.evidence}")
                 for label in labels:

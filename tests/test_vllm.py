@@ -21,7 +21,7 @@ from gputaskman.llm import (MAX_OFFLOAD_PARAMS, UNAUTHORIZED, ServerInfo, Server
                             offload_dict, offload_text, parse_vllm_offload, probe_server, vllm_metrics, vllm_models,
                             vllm_rate_text, vllm_token_counters, vllm_token_rates)
 from gputaskman.pdh import AdapterGpu, ProcGpu
-from gputaskman.procinfo import ProcDetail, ProcInspector, classify
+from gputaskman.procinfo import MappedModel, ProcDetail, ProcInspector, classify
 from gputaskman.report import to_dict, to_text
 from gputaskman.record import make_sample
 from gputaskman.vllm_endpoints import EndpointSampler, endpoint_mappings
@@ -31,6 +31,7 @@ LAUNCH = ["vllm", "serve", "org/model"]
 # Title/layout fixtures follow vllm-project/vllm at 499a3d1e1e338e3e866c0719cfe1f429e2b0b762:
 # utils/system_utils.py:set_process_title, v1/executor/multiproc_executor.py:setup_proc_title_and_log_prefix,
 # entrypoints/cli/serve.py:cmd, and entrypoints/launchers/api_server/entry.py:run_server.
+# PP and PP/TP suffixes follow multiproc_executor.py at bbeefbde4d0914d96e92674cce4458e0bcce4b22.
 
 # Constructed (not captured from a live server) from vllm/v1/metrics/loggers.py PrometheusStatLogger:
 # gauges and counters labelled model_name/engine; prometheus_client adds _total and _created to counters.
@@ -269,7 +270,14 @@ class VllmTests(unittest.TestCase):
             ("VLLM::Worker_TP0-extra", [], ""),
             ("VLLM::EngineCore_DP0", [], ""),
             ("VLLM::Worker_DP0_TP0", [], ""),
-            ("VLLM::Worker_PP0_TP0", [], ""),
+            ("VLLM::Worker_PP", [], ""),
+            ("VLLM::Worker_PP-1", [], ""),
+            ("VLLM::Worker_PP\uff10", [], ""),
+            ("VLLM::Worker_PP0_TP", [], ""),
+            ("VLLM::Worker_TP0_PP1", [], ""),
+            ("VLLM::Worker_DP0_PP0_TP1", [], ""),
+            ("python", ["VLLM::Worker_PP0_TP1-extra"], ""),
+            ("python", ["python", "VLLM::Worker_PP0"], ""),
             ("VLLM::APIServer_0", [], ""),
             ("vllm-helper", [], ""),
         ]
@@ -278,6 +286,15 @@ class VllmTests(unittest.TestCase):
                 d = ProcDetail(10, name, cmdline=cmd)
                 self.assertEqual(d.vllm_role, role)
                 self.assertEqual(classify(d, {}), "LLM" if role else "app")
+
+    def test_pipeline_worker_titles_only_classify(self):
+        for title in ("VLLM::Worker_PP0", "VLLM::Worker_PP12", "VLLM::Worker_PP0_TP0", "VLLM::Worker_PP1_TP12"):
+            for name, cmd in ((title, []), ("python", [title]), (title, LAUNCH)):
+                with self.subTest(name=name, cmd=cmd):
+                    d = ProcDetail(10, name, cmdline=cmd, runtimes=["PyTorch", "CUDA"])
+                    self.assertEqual(classify(d, {}), "LLM")
+                    self.assertEqual(d.vllm_role, "")  # no server association, even with inherited arguments
+                    self.assertFalse(d.has_model_evidence)
 
     def test_models_are_full_identifiers_only(self):
         for bad in (None, [], {}, {"data": None}, {"data": {}}, {"data": [None]},
@@ -573,6 +590,38 @@ class VllmTests(unittest.TestCase):
                     self.assertEqual(snap.procs[0].llm.server.models[0]["name"], "org/model")
             self.assertEqual(seen, [("/v1/models", None), ("/metrics", None)] * 4)
 
+    def test_pipeline_workers_never_probe_own_or_parent_listeners(self):
+        # The server command may omit the pipeline size. Even a single exclusive port is insufficient.
+        mapped = MappedModel("weights.safetensors", 1024, None, False)
+        for name, cmd, models in (("VLLM::Worker_PP0", LAUNCH + ["--log-file", "server.log"], []),
+                                  ("VLLM::Worker_PP0", LAUNCH + ["--log-file", "/server.log", "-c", "512"], [mapped]),
+                                  ("python", ["VLLM::Worker_PP1_TP0"], [mapped])):
+            for listener_pid in (10, 30):
+                with self.subTest(name=name, cmd=cmd, listener_pid=listener_pid):
+                    details = {10: ProcDetail(10, name, cmdline=cmd, models=models, create_time=3),
+                               20: ProcDetail(20, "VLLM::EngineCore", create_time=2),
+                               30: ProcDetail(30, "python", cmdline=LAUNCH, create_time=1)}
+                    with patch("gputaskman.llm.probe_server") as probe, patch("gputaskman.llm.parse_load_log") as log:
+                        _, snap = self.sample(details, {listener_pid: [8000]}, {10: 20, 20: 30})
+                    probe.assert_not_called()
+                    log.assert_not_called()
+                    row = snap.procs[0]
+                    self.assertEqual(row.kind, "LLM")
+                    self.assertEqual(snap.attributed, 512 * MiB)
+                    self.assertIn("vLLM pipeline worker", to_text(snap))
+                    item = to_dict(snap)["processes"][0]
+                    if models:
+                        self.assertIn("API discovery skipped", " ".join(item["llm"]["notes"]))
+                        self.assertIn("API discovery skipped", " ".join(row.llm.notes))
+                        self.assertIsNone(row.llm.server)
+                        self.assertIsNone(row.llm.server_source)
+                        self.assertEqual(row.llm.other_files, [mapped])
+                        self.assertEqual(row.llm.flags, {})
+                    else:
+                        self.assertIsNone(row.llm)
+                        self.assertNotIn("llm", item)
+                        self.assertIn("API discovery skipped", item["vllm_note"])
+
     def test_unclear_ancestry_or_listeners_never_probe(self):
         for reason in ("two servers", "shared port", "two ports", "unrelated parent",
                        "newer parent", "reused parent", "reused worker", "unknown start", "cycle",
@@ -689,6 +738,20 @@ class VllmTests(unittest.TestCase):
 
 
 class VllmUiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pipeline_title_explains_why_discovery_was_skipped(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_PP0", create_time=2)}
+        _, snap = VllmTests().sample(details, {}, {})
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("vLLM pipeline worker", text)
+                self.assertIn("API discovery skipped", text)
+
     async def test_parent_report_in_table_inspector_and_json(self):
         with listener() as (port, _):
             details = {10: ProcDetail(10, "VLLM::EngineCore", create_time=2),

@@ -1256,6 +1256,15 @@ creation times and their signatures. Only one exclusively owned listening port o
 server is accepted; shared/multiple listeners, unrelated or inaccessible ancestry and explicit
 distributed/data-parallel options give no association. There is no port scanning or matching by
 model name. Processes outside the visible PID namespace are not linked to local servers.
+
+An exact `VLLM::Worker_PP<n>` or `VLLM::Worker_PP<n>_TP<m>` process name or `argv[0]` marks a
+pipeline-parallel worker as `LLM`. The title gives no evidence of model residency. For these
+titles the monitor skips automatic API discovery even when the launch command omits the
+pipeline size. JSON explains this in `llm.notes` when independent evidence supports a
+breakdown and in `vllm_note` otherwise. Process identity is cached, so a title set after
+the first sample may require a fresh run. The [rank order](https://github.com/vllm-project/vllm/blob/bbeefbde4d0914d96e92674cce4458e0bcce4b22/vllm/v1/executor/multiproc_executor.py#L1307-L1321)
+was tested with fixtures. Live pipeline-parallel workloads are **not validated**.
+
 Source-grounded fixtures follow upstream vLLM commit
 [`499a3d1`](https://github.com/vllm-project/vllm/tree/499a3d1e1e338e3e866c0719cfe1f429e2b0b762):
 the default single-API launcher keeps its command line, starts EngineCore, and EngineCore starts
