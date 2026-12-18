@@ -104,6 +104,20 @@ class C2CReportTests(unittest.TestCase):
         quiet["processes"][0]["numa"]["cpu_bytes"]["0"] += MiB
         self.assertIn("(no process changed by 16 MB or more)", diff_text(diff(b_json, quiet)))
 
+    def test_invalid_numa_keys_do_not_hide_valid_nodes_in_diff_or_replay(self):
+        s = snapshot()
+        s.c2c = C2CTopology({0: 480 * GiB}, None, "not_exposed")
+        s.procs[0].numa = NumaResidency({0: GiB}, None, 100.0)
+        recorded = json.loads(dump(s, True))
+        for key in ("²", "00", "9" * 5000):
+            with self.subTest(prefix=key[:4]):
+                recorded["c2c"]["cpu_total_bytes"] = {"0": 480 * GiB, key: None}
+                recorded["processes"][0]["numa"]["cpu_bytes"] = {"0": GiB, key: None}
+                row = diff(recorded, recorded)["processes"][0]
+                self.assertEqual(list(row["numa"]["cpu_bytes"]), ["0"])
+                self.assertEqual(row["numa"]["cpu_bytes"]["0"]["delta"], 0)
+                self.assertIn("NUMA CPU RAM N0 1.00 GB", process_rows(recorded)[0][0][7])
+
     def test_replay_shows_recorded_c2c_and_numa_without_changing_vram_or_peaks(self):
         class View:
             path = "grace.jsonl"

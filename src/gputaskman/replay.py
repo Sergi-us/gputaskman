@@ -23,6 +23,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import DataTable, Footer, Static
 
+from . import diff
 from .dxgi import VENDORS
 from .llm import gb
 from .nvml import format_metric
@@ -909,17 +910,8 @@ def _numa_bytes(value) -> str:
 
 
 def _numa_nodes(nodes) -> str:
-    if not isinstance(nodes, dict):
-        return "n/a"
-    parsed = []
-    for key, value in nodes.items():
-        if isinstance(key, str) and key.isdigit():
-            parsed.append((int(key), value))
-        elif isinstance(key, int) and not isinstance(key, bool) and key >= 0:
-            parsed.append((key, value))
-    if not parsed:
-        return "n/a"
-    return ", ".join(f"N{node} {_numa_bytes(value)}" for node, value in sorted(parsed))
+    parsed = diff.recorded_nodes(nodes)
+    return ", ".join(f"N{node} {_numa_bytes(parsed[node])}" for node in sorted(parsed)) or "n/a"
 
 
 def _c2c_line(snapshot: dict) -> str:

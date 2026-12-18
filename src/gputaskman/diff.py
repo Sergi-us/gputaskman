@@ -162,12 +162,17 @@ def _files(b: dict | None, a: dict | None) -> dict:
             "removed": [{"path": p, "sources": m.get("sources")} for p, m in fb.items() if p not in fa]}
 
 
-def _node_key(key) -> int | None:
-    if isinstance(key, str) and key.isdigit():
-        return int(key)
-    if isinstance(key, int) and not isinstance(key, bool) and key >= 0:
-        return key
-    return None
+def recorded_nodes(nodes) -> dict:
+    """Keep integer node IDs and their canonical JSON spelling. Bound conversion of untrusted keys."""
+    if not isinstance(nodes, dict):
+        return {}
+    parsed = {}
+    for key, value in nodes.items():
+        if isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", key):
+            key = int(key)
+        if isinstance(key, int) and not isinstance(key, bool) and 0 <= key <= 0x7fffffff:
+            parsed[key] = value
+    return parsed
 
 
 def _numa(b: dict | None, a: dict | None, cb: dict | None = None, ca: dict | None = None) -> dict | None:
@@ -175,16 +180,12 @@ def _numa(b: dict | None, a: dict | None, cb: dict | None = None, ca: dict | Non
     na = a.get("numa") if isinstance(a, dict) and isinstance(a.get("numa"), dict) else None
     if nb is None and na is None:
         return None
-    cpu_b = nb.get("cpu_bytes") if nb and isinstance(nb.get("cpu_bytes"), dict) else {}
-    cpu_a = na.get("cpu_bytes") if na and isinstance(na.get("cpu_bytes"), dict) else {}
-    topo_b = cb.get("cpu_total_bytes") if isinstance(cb, dict) and isinstance(cb.get("cpu_total_bytes"), dict) else {}
-    topo_a = ca.get("cpu_total_bytes") if isinstance(ca, dict) and isinstance(ca.get("cpu_total_bytes"), dict) else {}
-    node_ids = sorted({n for d in (cpu_b, cpu_a, topo_b, topo_a) for k in d if (n := _node_key(k)) is not None})
-
-    def read_node(mapping: dict, nid: int):
-        return mapping[str(nid)] if str(nid) in mapping else mapping.get(nid)
-
-    cpu = {str(nid): change(read_node(cpu_b, nid), read_node(cpu_a, nid)) for nid in node_ids}
+    cpu_b = recorded_nodes(_get(nb, "cpu_bytes"))
+    cpu_a = recorded_nodes(_get(na, "cpu_bytes"))
+    topo_b = recorded_nodes(cb.get("cpu_total_bytes")) if isinstance(cb, dict) else {}
+    topo_a = recorded_nodes(ca.get("cpu_total_bytes")) if isinstance(ca, dict) else {}
+    node_ids = sorted(cpu_b.keys() | cpu_a.keys() | topo_b.keys() | topo_a.keys())
+    cpu = {str(nid): change(cpu_b.get(nid), cpu_a.get(nid)) for nid in node_ids}
     hbm_online = ((isinstance(cb, dict) and cb.get("hbm_status") == "online")
                   or (isinstance(ca, dict) and ca.get("hbm_status") == "online")
                   or (nb is not None and _finite(nb.get("hbm_bytes")) is not None)
