@@ -54,8 +54,29 @@ def _unattributed(s: dict):
 PLACEHOLDER_NAMES = ("?", "(outside this container)", "(unresolved host PID)")  # never pair these by name
 
 
+def _text(v) -> str | None:
+    return v if isinstance(v, str) and v else None
+
+
+def _host_key(p: dict) -> tuple[bool, str | None]:
+    """(valid, host): malformed non-None hosts never pair with local (None) rows."""
+    raw = p.get("host")
+    if raw is None or raw == "":
+        return True, None
+    return (True, raw) if isinstance(raw, str) else (False, None)
+
+
+def _name_key(p: dict) -> tuple[bool, str | None]:
+    raw = p.get("name")
+    if raw is None:
+        return True, None
+    return (True, raw) if isinstance(raw, str) else (False, None)
+
+
 def _named(p: dict) -> bool:
-    return p.get("host") not in ("outside", "nvml") and p.get("name") not in PLACEHOLDER_NAMES
+    host_ok, host = _host_key(p)
+    name = _text(p.get("name"))
+    return host_ok and name is not None and host not in ("outside", "nvml") and name not in PLACEHOLDER_NAMES
 
 
 def _finite(v) -> float | None:
@@ -77,8 +98,20 @@ def _recycled(b: dict, a: dict) -> bool:
     Unknown or malformed start times (older snapshots, protected processes) never conflict. Rows are only
     ever paired within one host, so the PID needs no namespace check here."""
     sb, sa = _started(b), _started(a)
-    return (b.get("pid") is not None and b.get("pid") == a.get("pid") and sb is not None and sa is not None
+    # Equal raw IDs can veto a fallback match, but only integer IDs can establish one.
+    pb, pa = b.get("pid"), a.get("pid")
+    return (pb is not None and pb == pa and sb is not None and sa is not None
             and abs(sb - sa) > SAME_PROCESS_SECS)
+
+
+def _ports(p: dict) -> tuple[int, ...] | None:
+    raw = p.get("ports")
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    ports = [_num(port) for port in raw]
+    if any(port is None for port in ports):
+        return None
+    return tuple(sorted(ports))
 
 
 def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict | None, str]]:
@@ -88,24 +121,33 @@ def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict
     A PID that comes back with a different start time is another process and is never paired, by any rule.
     Every row comes back exactly once: paired, new, or gone.
     """
-    keys = [(p.get("host"), p.get("pid")) for p in before]
-    unique = {k for k in keys if k[1] is not None and keys.count(k) == 1}
+    before = [p for p in before if isinstance(p, dict)]
+    after = [p for p in after if isinstance(p, dict)]
+    keys = [(_host_key(p), _num(p.get("pid"))) for p in before]
+    valid_keys = [(host, pid) for (ok, host), pid in keys if ok and pid is not None]
+    unique = {k for k in valid_keys if valid_keys.count(k) == 1}
     left = dict(enumerate(before))
-    by_pid = {k: i for i, k in enumerate(keys) if k in unique}
+    by_pid = {(host, pid): i for i, ((ok, host), pid) in enumerate(keys) if ok and (host, pid) in unique}
     pairs: list[tuple[dict | None, dict | None, str]] = []
     rest: list[dict] = []
     for a in after:
-        i = by_pid.get((a.get("host"), a.get("pid")))
-        if i is not None and i in left and left[i].get("name") == a.get("name") and not _recycled(left[i], a):
-            pairs.append((left.pop(i), a, "pid"))
-        else:
-            rest.append(a)
+        a_host_ok, a_host = _host_key(a)
+        a_pid = _num(a.get("pid"))
+        i = by_pid.get((a_host, a_pid)) if a_host_ok and a_pid is not None else None
+        if i is not None and i in left and not _recycled(left[i], a):
+            b_name_ok, b_name = _name_key(left[i])
+            a_name_ok, a_name = _name_key(a)
+            if b_name_ok and a_name_ok and b_name == a_name:
+                pairs.append((left.pop(i), a, "pid"))
+                continue
+        rest.append(a)
 
     def ports(p: dict):
-        return (p.get("host"), p.get("name"), tuple(sorted(p["ports"]))) if p.get("ports") and _named(p) else None
+        ps = _ports(p)
+        return (_text(p.get("host")), _text(p.get("name")), ps) if ps and _named(p) else None
 
     def name(p: dict):
-        return (p.get("host"), p.get("name")) if _named(p) else None
+        return (_text(p.get("host")), _text(p.get("name"))) if _named(p) else None
 
     for how, key in (("name+ports", ports), ("name", name)):
         olds: dict = {}
@@ -129,10 +171,11 @@ def _segments(p: dict | None) -> tuple[dict[str, int | None], dict[str, bool]]:
     sums: dict[str, int | None] = {}
     exact: dict[str, bool] = {}
     llm_data = _get(p, "llm")
-    for s in (llm_data.get("segments") if isinstance(llm_data, dict) else None) or []:
+    raw_segments = llm_data.get("segments") if isinstance(llm_data, dict) else None
+    for s in raw_segments if isinstance(raw_segments, list) else ():
         if not isinstance(s, dict):
             continue
-        k = s.get("kind") or "unknown"
+        k = _text(s.get("kind")) or "unknown"
         raw = _finite(s.get("bytes"))
         total = sums.get(k, 0)
         # A partial sum would understate this kind's total.
@@ -143,6 +186,8 @@ def _segments(p: dict | None) -> tuple[dict[str, int | None], dict[str, bool]]:
 
 def _runtime(b: dict | None, a: dict | None) -> dict | None:
     lb, la = _get(b, "llm"), _get(a, "llm")
+    lb = lb if isinstance(lb, dict) else None
+    la = la if isinstance(la, dict) else None
     if not lb and not la:
         return None
     sb, eb = _segments(b)
@@ -156,18 +201,34 @@ def _runtime(b: dict | None, a: dict | None) -> dict | None:
     }
 
 
+def _file_map(p: dict | None) -> dict[str, list[str] | None]:
+    raw = _get(p, "model_files")
+    if not isinstance(raw, list):
+        return {}
+    out: dict[str, list[str] | None] = {}
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        path = _text(m.get("path"))
+        if path is None:
+            continue
+        raw_sources = m.get("sources")
+        sources = [s for s in raw_sources if isinstance(s, str) and s] if isinstance(raw_sources, list) else None
+        out[path] = sources
+    return out
+
+
 def _files(b: dict | None, a: dict | None) -> dict:
-    fb = {m.get("path"): m for m in _get(b, "model_files") or []}
-    fa = {m.get("path"): m for m in _get(a, "model_files") or []}
-    return {"added": [{"path": p, "sources": m.get("sources")} for p, m in fa.items() if p not in fb],
-            "removed": [{"path": p, "sources": m.get("sources")} for p, m in fb.items() if p not in fa]}
+    fb, fa = _file_map(b), _file_map(a)
+    return {"added": [{"path": p, "sources": sources} for p, sources in fa.items() if p not in fb],
+            "removed": [{"path": p, "sources": sources} for p, sources in fb.items() if p not in fa]}
 
 
 def _proc(b: dict | None, a: dict | None, how: str) -> dict:
     p = a or b or {}
     return {
-        "name": p.get("name"), "host": p.get("host"), "match": how,
-        "pid_before": _get(b, "pid"), "pid_after": _get(a, "pid"),
+        "name": _text(p.get("name")), "host": _text(p.get("host")), "match": how,
+        "pid_before": _num(_get(b, "pid")), "pid_after": _num(_get(a, "pid")),
         "measured": {k: change(_get(b, k), _get(a, k)) for k in MEASURED},
         "inferred": {"vram_inferred_bytes": change(_get(b, "vram_inferred_bytes"), _get(a, "vram_inferred_bytes"))},
         "runtime": _runtime(b, a),
@@ -267,7 +328,7 @@ def diff(before: dict, after: dict) -> dict:
     seconds = round(delta, 1) if _finite(delta) is not None else None
     return {"gpu": after.get("gpu"), "backend": after.get("backend"),
             "adapter_check": adapter_check, "adapter_note": adapter_note, "seconds": seconds,
-            "memory_note": after.get("memory_note") or before.get("memory_note"),
+            "memory_note": _text(after.get("memory_note")) or _text(before.get("memory_note")),
             "device": device, "processes": procs}
 
 
@@ -377,7 +438,7 @@ def to_text(d: dict) -> str:
             for f in p["model_files"][key]:
                 detail.append(f"  model file {verb}: {f['path']} [{', '.join(f['sources'] or [])}]")
         if detail:
-            out += ["", f"{p['name']} ({_pid(p)})"] + detail
+            out += ["", f"{p['name'] or '?'} ({_pid(p)})"] + detail
     if any(p["model_files"]["added"] or p["model_files"]["removed"] for p in procs):
         out += ["", "Model files show what a process opened or named, not what is resident in GPU memory."]
     if any(p["match"] in ("new", "gone") for p in procs):

@@ -7,9 +7,11 @@ import json
 import os
 
 from .collector import ProcRow, Snapshot
-from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, server_gauge_text, vllm_rate_text
+from .llm import (LOG_HISTORY_LABEL, gb, log_buffer_text, offload_dict, offload_text,
+                  server_gauge_text, vllm_rate_text)
 from .nvml import format_metric
 from .pdh import ProcGpu
+from .procinfo import VLLM_PIPELINE_NOTE
 from .tcc import TccAdapter
 
 
@@ -226,6 +228,8 @@ def to_dict(s: Snapshot) -> dict:
             item["mlx_model"] = p.detail.mlx_arg
         if p.detail.torch_arg:
             item["torch_model"] = p.detail.torch_arg
+        if not p.llm and p.detail.vllm_pipeline_worker:
+            item["vllm_note"] = VLLM_PIPELINE_NOTE
         if p.handy:
             item["handy"] = dataclasses.asdict(p.handy)
         if p.llm:
@@ -243,10 +247,11 @@ def to_dict(s: Snapshot) -> dict:
                            for i, g in enumerate(p.llm.models)],
                 "segments": [dataclasses.asdict(x) for x in p.llm.segments],
                 "kv_bytes_per_token": p.llm.kv_per_token, "n_ctx": p.llm.n_ctx, "flags": p.llm.flags,
+                "offload": offload_dict(p.llm.offload),
                 "server": server,
                 "server_source": p.llm.server_source,
                 "log_source": p.llm.log_source,
-                "log_history": [{"device": record.device, "kind": record.kind, "bytes": record.bytes,
+                "log_history": [{"device": record.device, "tier": record.tier, "kind": record.kind, "bytes": record.bytes,
                                  "timestamp": record.timestamp, "timestamp_issue": record.timestamp_issue}
                                 for record in p.llm.log],
                 "notes": p.llm.notes,
@@ -387,9 +392,11 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         if not p.llm:
             path_args = [m for m in p.detail.models if "path-arg" in m.sources]
             labels = p.detail.launch_labels()
-            if path_args or labels:
+            if path_args or labels or p.detail.vllm_pipeline_worker:
                 out.append("")
                 out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+                if p.detail.vllm_pipeline_worker:
+                    out.append(f"   {VLLM_PIPELINE_NOTE}")
                 for m in path_args:
                     out.append(f"   file: {m.store_name or m.path}  ({gb(m.size)})  evidence: {m.evidence}")
                 for label in labels:
@@ -425,6 +432,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                 out.append(f"   {gauges}")
             if rates := vllm_rate_text(sv):
                 out.append(f"   {rates}")
+        if offload_line := offload_text(p.llm.offload):
+            out.append(f"   {offload_line}")
         if p.llm.log:
             out.append(f"   {LOG_HISTORY_LABEL}: {p.llm.log_source}")
             out.extend(f"     {log_buffer_text(record, p.detail.create_time)}" for record in p.llm.log)
