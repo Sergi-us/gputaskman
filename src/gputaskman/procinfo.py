@@ -76,6 +76,8 @@ MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "e
 AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI", "AI+video"}
 _DECISION_NAME = re.compile(r"(?<![a-z0-9])(?:openjev|laya|julia-1|lev|kev)(?![a-z0-9])", re.I)
 _VLLM_WORKER = re.compile(r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?)")
+_VLLM_PP_WORKER = re.compile(r"VLLM::Worker_PP[0-9]+(?:_TP[0-9]+)?")
+VLLM_PIPELINE_NOTE = "vLLM pipeline worker. API discovery skipped because the title does not identify a server."
 MiB = 1 << 20
 INSTALLED_TTL = 300.0
 _SKIP_DIRS = {"ebwebview", "cache", "code cache", "gpucache", "node_modules", "logs", "crashpad", "locales", "__pycache__"}
@@ -165,8 +167,15 @@ class ProcDetail:
         return self.name.lower() in ("foundrylocald.exe", "foundrylocald")
 
     @property
+    def vllm_pipeline_worker(self) -> bool:
+        return bool(_VLLM_PP_WORKER.fullmatch(self.name)
+                    or (self.cmdline and _VLLM_PP_WORKER.fullmatch(self.cmdline[0])))
+
+    @property
     def vllm_role(self) -> str:
-        """A process signature, not evidence that a model is resident in this process."""
+        """A signature for local API discovery, not evidence of model residency."""
+        if self.vllm_pipeline_worker:
+            return ""  # The title establishes a distributed layout even if inherited launch flags omit it.
         if any(_VLLM_WORKER.fullmatch(s) for s in (self.name, *self.cmdline[:1])):
             return "worker"
         cmd = self.cmdline
@@ -862,7 +871,7 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
             return k
     if any(m.has_model_evidence and m.kind_hint == "decision model" for m in d.models):
         return "decision?"
-    if d.vllm_role or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
+    if d.vllm_pipeline_worker or d.vllm_role or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
         return "LLM"
     if d.foundry_local:
         return "AI"
