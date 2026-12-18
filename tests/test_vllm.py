@@ -17,8 +17,9 @@ from textual.widgets import Static
 
 from gputaskman.app import GpuTaskManager
 from gputaskman.collector import Collector, Snapshot
-from gputaskman.llm import (UNAUTHORIZED, ServerInfo, ServerProber, TokenSample, build_view, probe_server, vllm_metrics,
-                            vllm_models, vllm_rate_text, vllm_token_counters, vllm_token_rates)
+from gputaskman.llm import (MAX_OFFLOAD_PARAMS, UNAUTHORIZED, ServerInfo, ServerProber, TokenSample, build_view,
+                            offload_dict, offload_text, parse_vllm_offload, probe_server, vllm_metrics, vllm_models,
+                            vllm_rate_text, vllm_token_counters, vllm_token_rates)
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector, classify
 from gputaskman.report import to_dict, to_text
@@ -720,3 +721,119 @@ class VllmUiTests(unittest.IsolatedAsyncioTestCase):
                                  app.query_one("#inspector", Static).content.renderables)
                 self.assertIn("vLLM /metrics (runtime-reported): requests running 3, waiting 0, "
                               "KV-cache pool 42.0%", text)
+
+    async def test_offload_settings_in_inspector_for_verified_parent_worker(self):
+        parent_cmd = LAUNCH + ["--tensor-parallel-size", "2", "--cpu-offload-gb", "64",
+                               "--cpu-offload-params", "experts", "--kv-offloading-size", "128",
+                               "--kv-offloading-backend", "native"]
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2),
+                   20: ProcDetail(20, "python", cmdline=parent_cmd, create_time=1)}
+        _, snap = VllmTests().sample(details, {}, {10: 20})
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("Offload settings (runtime-configured, parent process launch flags; "
+                              "not measured residency):", text)
+                self.assertIn("CPU weight offload 64 GiB/GPU (params: experts)", text)
+                self.assertIn("KV offload 128 GiB total (native)", text)
+
+
+class VllmOffloadTests(unittest.TestCase):
+    def test_no_offload_flags_returns_none_even_with_config(self):
+        self.assertIsNone(parse_vllm_offload(LAUNCH))
+        self.assertIsNone(parse_vllm_offload(LAUNCH + ["--config", "launch.yaml"]))
+
+    def test_parses_uva_prefetch_kv_and_swap_with_underscores_and_equals(self):
+        cmd = LAUNCH + [
+            "--offload_backend=uva",
+            "--cpu_offload_gb", "32.5",
+            "--cpu-offload-params", "experts", "w2_weight",
+            "--offload-group-size=8",
+            "--offload_num_in_group", "2",
+            "--offload-prefetch-step", "1",
+            "--offload_params", "mlp.experts",
+            "--kv_offloading_size=64",
+            "--kv-offloading-backend", "lmcache",
+            "--swap_space", "8",
+            "--config", "serve.yaml",
+        ]
+        parsed = parse_vllm_offload(cmd, source="process")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.runtime, "vllm")
+        self.assertEqual(parsed.offload_backend, "uva")
+        self.assertEqual(parsed.cpu_offload_gb, 32.5)
+        self.assertEqual(parsed.cpu_offload_params, ["experts", "w2_weight"])
+        self.assertEqual(parsed.offload_group_size, 8)
+        self.assertEqual(parsed.offload_num_in_group, 2)
+        self.assertEqual(parsed.offload_prefetch_step, 1)
+        self.assertEqual(parsed.offload_params, ["mlp.experts"])
+        self.assertEqual(parsed.kv_offloading_size_gib, 64.0)
+        self.assertEqual(parsed.kv_offloading_backend, "lmcache")
+        self.assertEqual(parsed.swap_space_gib, 8.0)
+        self.assertTrue(parsed.config_file_present)
+
+        data = offload_dict(parsed)
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertEqual(data["runtime"], "vllm")
+        self.assertNotIn("n_cpu_moe", data)
+        text = offload_text(parsed)
+        self.assertIn("CPU weight offload 32.5 GiB/GPU (params: experts, w2_weight)", text)
+        self.assertIn("prefetch group 8 layers (2/group, prefetch 1, params: mlp.experts)", text)
+        self.assertIn("KV offload 64 GiB total (lmcache)", text)
+        self.assertIn("KV swap space 8 GiB/GPU", text)
+        self.assertIn("--config file not read", text)
+
+    def test_rejects_invalid_values_and_preserves_explicit_zero(self):
+        bad = parse_vllm_offload(LAUNCH + [
+            "--cpu-offload-gb", "NaN",
+            "--kv-offloading-size", "inf",
+            "--swap-space", "-4",
+            "--offload-num-in-group", "0",
+            "--offload-group-size", "-2",
+            "--api-key", "--cpu-offload-gb",
+        ])
+        self.assertIsNone(bad)
+        explicit_zero = parse_vllm_offload(LAUNCH + ["--cpu-offload-gb", "0"])
+        self.assertIsNotNone(explicit_zero)
+        self.assertEqual(explicit_zero.cpu_offload_gb, 0.0)
+        missing_val = parse_vllm_offload(LAUNCH + ["--cpu-offload-gb", "--kv-offloading-size", "16"])
+        self.assertIsNone(missing_val.cpu_offload_gb)
+        self.assertEqual(missing_val.kv_offloading_size_gib, 16.0)
+        many = parse_vllm_offload(LAUNCH + ["--cpu-offload-params"] + [f"p{i}" for i in range(MAX_OFFLOAD_PARAMS + 5)])
+        self.assertEqual(len(many.cpu_offload_params), MAX_OFFLOAD_PARAMS)
+
+    def test_worker_inherits_offload_only_from_verified_unambiguous_parent(self):
+        parent_cmd = LAUNCH + ["--tensor-parallel-size", "2", "--cpu-offload-gb", "64", "--kv-offloading-size", "128"]
+        details = {
+            10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2.0),
+            20: ProcDetail(20, "python", cmdline=parent_cmd, create_time=1.0),
+        }
+        _, snap = VllmTests().sample(details, {}, {10: 20})
+        self.assertEqual(snap.attributed, 512 * MiB)
+        data = to_dict(snap)["processes"][0]["llm"]["offload"]
+        self.assertEqual(data["source"], "parent")
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertEqual(data["cpu_offload_gb"], 64.0)
+        self.assertEqual(data["kv_offloading_size_gib"], 128.0)
+        text = to_text(snap)
+        self.assertIn("parent process launch flags; not measured residency", text)
+        self.assertIn("CPU weight offload 64 GiB/GPU", text)
+        self.assertIn("KV offload 128 GiB total", text)
+
+        ambig_details = {
+            10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2.0),
+            20: ProcDetail(20, "python", cmdline=parent_cmd + ["--data-parallel-size", "2"], create_time=1.0),
+        }
+        _, snap_ambig = VllmTests().sample(ambig_details, {}, {10: 20})
+        self.assertIsNone(to_dict(snap_ambig)["processes"][0]["llm"]["offload"])
+
+        nodes = chain(details, {10: 20})
+        nodes[20].create_time.return_value = 99.0
+        _, snap_recycled = VllmTests().sample(details, {}, {10: 20}, nodes=nodes)
+        self.assertIsNone(to_dict(snap_recycled)["processes"][0]["llm"]["offload"])
+

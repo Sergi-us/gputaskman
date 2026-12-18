@@ -1232,7 +1232,7 @@ reading is NVML's memory-activity percentage, **not measured bandwidth in GB/s**
 | llama.cpp / llama-server | GGUF discovery, CLI settings, buffer logs, `/props` + `/v1/models` state, slots, and throughput; exercised live. New `/metrics` request and KV-cache pool gauges are runtime-reported and fixture-tested, **not validated live** |
 | Ollama | Bundled runners, mapped GGUF blobs named from Ollama manifests (`qwen3:14b`), parent `/api/ps`, compatible `server.log`; exercised live |
 | LM Studio | Mapped files named from its models folder, `/api/v1/models` (falls back to `/api/v0/models`); tested with fixture responses, not yet end to end |
-| vLLM | Recognized launch/worker signatures; `/v1/models` identifiers from an own listener or a verified parent, labelled API-reported, never worker residency or memory placement. Running/waiting requests and KV-cache pool usage from `/metrics`, labelled runtime-reported for the server's engine, not per worker, per GPU or GPU memory. Prompt and generation token rates derived from two `/metrics` counter readings (null until then). Fixture-tested, including a real lightweight child process and HTTP listener; live Linux single-GPU and TP hardware **not validated** |
+| vLLM | Recognized launch/worker signatures; `/v1/models` identifiers from an own listener or a verified parent, labelled API-reported, never worker residency or memory placement. Running/waiting requests and KV-cache pool usage from `/metrics`, labelled runtime-reported for the server's engine, not per worker, per GPU or GPU memory. Prompt and generation token rates derived from two `/metrics` counter readings (null until then). Explicit offload launch flags (`--offload-backend`, `--cpu-offload-gb`, `--cpu-offload-params`, `--offload-group-size`, `--offload-num-in-group`, `--offload-prefetch-step`, `--offload-params`, `--kv-offloading-size`, `--kv-offloading-backend`, `--swap-space`) from the server or a verified unambiguous parent, labelled runtime-configured (`--config` files are never opened). Fixture-tested, including a real lightweight child process and HTTP listener; live Linux single-GPU and TP hardware **not validated** |
 | Foundry Local | Recognized `foundrylocald` daemon; `/models/loaded` IDs from its own listener, labelled API-reported. No catalog-as-loaded fallback, model byte estimates or per-GPU placement claim. Live-checked with Foundry Local 0.14 on Snapdragon; see below |
 | stable-diffusion.cpp (`--diffusion-model`) | Diffusion, text-encoder and VAE files from launch arguments; no LLM memory breakdown |
 | Hugging Face cache | `models--org--repo` snapshot paths are named `org/repo`. A blob is named the same way when a snapshot symlink lists it as `model.safetensors`, `pytorch_model.bin`, or a numbered shard of either; the blob file is not read |
@@ -1520,11 +1520,21 @@ an authenticated own-port result cannot silently satisfy a parent request.
 
 Ollama's local `server.log` is considered when one Ollama runner is detected. The monitor reads at
 most 512 KiB from the tail and shows recent runtime-reported buffer records in a separate history
-section in text and the inspector. Each record uses only its own timestamp, if present. Records
+section in text and the inspector. Each record uses only its own timestamp, if present, and carries a
+memory tier (`gpu`, `host` for `CPU` / `CPU_Mapped` / `CPU_REPACK` / `*_Host` / `MMAP`, or `remote`
+for `RPC[...]`). Records
 are not summed or assumed to describe the same load, and never enter the current allocation
-breakdown. In JSON, `llm.log_history` lists the device, buffer kind, bytes, timestamp, and
+breakdown. In JSON, `llm.log_history` lists the device, tier, buffer kind, bytes, timestamp, and
 `timestamp_issue` for each record, separately from current `segments`. Missing timestamps are
 `null`; timezone-free or unusable timestamps are not compared to process start.
+Explicit launch-flag offload settings for `llama.cpp` (`-cmoe`/`--cpu-moe`, `-ncmoe`/`--n-cpu-moe`,
+`-ncffn`/`--n-cpu-ffn`, `--moe-cache-mib`, `--moe-cache-fit`, `-nkvo`/`--no-kv-offload`,
+`-ot`/`--override-tensor`, and partial `-ngl`) and `vLLM` (`--offload-backend`, `--cpu-offload-gb`,
+`--cpu-offload-params`, `--offload-group-size`, `--offload-num-in-group`, `--offload-prefetch-step`,
+`--offload-params`, `--kv-offloading-size`, `--kv-offloading-backend`, `--swap-space`) are reported
+separately in `llm.offload` as `runtime-configured` (from the process's own command line or a
+verified unambiguous vLLM parent server, never added to measured VRAM or `attributed`, and never
+reading `--config` files).
 Any inferred remainder in the current breakdown is runtime/unknown overhead, not an exact
 measurement of the CUDA context.
 
