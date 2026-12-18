@@ -60,6 +60,7 @@ cli.py ──► Collector.sample()  (collector.py)
             │                  macos.py MacCounters (IOKit Metal clients + footprint poller: dirty and swapped graphics bytes)
             ├─ device metrics  nvml.py; drm.py read_device (AMD and Intel, Linux) (macOS: MacCounters.device from IOKit)
             ├─ WSL host        wslhost.py: HostStream (powershell PDH via interop), ContextTracker
+            ├─ C2C placement   grace.py (native Linux NUMA mappings, separate from NVML VRAM)
             ├─ processes       procinfo.py: runtime DLLs, mapped files, cmdline, classify()
             ├─ model naming    stores.py (Ollama, LM Studio, Hugging Face), gguf.py (header, kind, sizes)
             ├─ LLM detail      llm.py: buffer logs, ServerProber (local APIs), build_view()
@@ -169,6 +170,9 @@ Validated live: Windows 11 with an RTX 4080 SUPER (WDDM, plus WSL2), a Linux con
 RTX 3060 Ti, macOS 26.3.1 on an M4 Mac mini (Metal; own-user processes, not run as root),
 bare-metal Linux with an amdgpu Radeon RX 9070-series card plus a Radeon 610M (DRM path), and
 bare-metal Linux on a laptop with an RTX 4050 Laptop GPU plus an AMD Phoenix iGPU (NVML and DRM side by side).
+A contributor tested native Linux arm64 C2C placement with Pythia-160M and an 8 GiB CPU allocation
+on GH200 (R580 and R620), GB200 (R595) and GB300 (R620). Only the R620 GH200 exposed an HBM
+node. The two-GPU GB200 check covered adapter selection, rendering and scan rotation.
 Asahi Linux on an M2 MacBook Air (`asahi` driver, no fdinfo: GPU detection, holder listing, the `~` mapped-memory estimate and the devicetree max clock) was validated by a contributor; its SMC GPU temperature/power lookup is fixture-only.
 A contributor checked Windows 11 ARM64 and WSL2 with a GB300 (MCDM) and RTX PRO 6000 (WDDM),
 driver 621.21. Native and guest CUDA runs used 1 GiB of device memory and 384 MiB of pinned RAM.

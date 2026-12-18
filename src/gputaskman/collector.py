@@ -15,6 +15,7 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
+from .grace import C2CTopology, NumaCache, NumaResidency, NumaScan, read_residency
 from .llm import (SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
                   under_vram_pressure)
 from .vllm_endpoints import EndpointReading
@@ -65,6 +66,7 @@ class ProcRow:
     gpu_index: int | None = None
     ram: int | None = None  # system RAM (working set) from host.py; None = unknown, not zero
     cpu: float | None = None  # % of the whole machine from host.py; None until the second sample
+    numa: NumaResidency | None = None
 
     @property
     def key(self) -> str:
@@ -160,6 +162,7 @@ class Snapshot:
     process_memory_available: bool = True
     nv_lost: bool = False  # NVML faulted for this GPU after a disable/re-enable; restart restores it
     vllm_endpoints: list[EndpointReading] = field(default_factory=list)
+    c2c: C2CTopology | None = None
 
     @property
     def host_data(self) -> bool:
@@ -276,6 +279,7 @@ def _llm_wanted(row, separate_vram: bool) -> bool:
 
 
 class Collector:
+    c2c: C2CTopology | None = None
     DEEP_TOP_N = 25  # budgeted scans: the top N VRAM users plus anything busy
     _mac_driver = ""  # "macOS 26.3.1" on the metal backend, read once at startup
     SCAN_BUDGET = 0.15  # seconds of memory-map scanning per sample; leftovers wait for the next sample
@@ -292,7 +296,7 @@ class Collector:
         return "drm" if self.drm_card is not None else BACKEND
 
     def __init__(self, gpu_index: int = 0, scan_budget: float | None = SCAN_BUDGET, host: bool = True,
-                 adapters: list[Adapter] | None = None) -> None:
+                 adapters: list[Adapter] | None = None, *, numa_cache: NumaCache | None = None) -> None:
         self.adapters = [a for a in (enumerate_adapters() if adapters is None else adapters) if not a.software]
         self.adapter = select_adapter(self.adapters, gpu_index)
         self._windows_driver = (adapter_driver_version(self.adapter.device_instance_id)
@@ -344,6 +348,9 @@ class Collector:
                 self.ascend = AscendCounters(chips=[self.ascend_chip])
                 self.counters.ascend = self.ascend
         self.inspector = ProcInspector()
+        self.numa_cache = numa_cache if numa_cache is not None else NumaCache()
+        if self.backend == "nvml" and self.adapter and self.adapter.vendor_id == VENDOR_NVIDIA:
+            self.c2c = self.counters.c2c_topology(self.adapter.luid)
         self.prober = ServerProber()
         self.scan_budget = scan_budget  # None = scan every eligible local process now (one-shot output)
         self.gpu_index = gpu_index
@@ -476,7 +483,7 @@ class Collector:
                     or getattr(self, "_windows_driver", "")),
             cuda=self.nvml.cuda_version if nv and nv.source == "NVML" else "", vram_total=total,
             vram_used=used,
-            shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend,
+            shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend, c2c=self.c2c,
             shared_is_spill=not (integrated_gpu or (self.drm_card is not None and self.drm_card.integrated)),
         )
         snap.mcdm_pdh = mcdm_pdh
@@ -646,6 +653,8 @@ class Collector:
             if row.kind in AI_KINDS and ("\\ollama\\" in exe or "/ollama/" in exe or
                                          (d.name.lower().startswith("ollama") and "runner" in d.cmdline)):
                 ollama_runners.append(row)
+        if self.c2c is not None:
+            self._scan_numa(local_rows, deep_pids, self.c2c, snap.taken, deadline)
         for row in snap.procs:
             if row.host:
                 continue
@@ -719,6 +728,37 @@ class Collector:
 
         self.inspector.prune(set(procs))
         return snap
+
+    def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
+                   now: float, deadline: float | None) -> None:
+        # Placement can change with steady VRAM. A one-shot reading always bypasses the TUI cache.
+        stale = []
+        for row in rows:
+            d = row.detail
+            if deadline is None or not topology.cpu_total_bytes or not d.create_time:
+                row.numa = read_residency(row.pid, d.create_time, topology, deadline)
+                continue
+            key = (row.pid, d.create_time)
+            scan = self.numa_cache.get(key)
+            if scan is None or now < scan.tried_at:  # Also invalidate on clock rollback.
+                scan = self.numa_cache[key] = NumaScan()
+            d.numa_scan = scan
+            gap = min(60, ProcInspector.SCAN_MIN_GAP * 2 ** max(0, scan.timeouts - 1))
+            if now - scan.tried_at < gap:
+                row.numa = scan.project(topology)
+            elif row.pid not in deep_pids:
+                row.numa = scan.project(topology, f"Outside the top {self.DEEP_TOP_N} and below 2% GPU. "
+                                                 "Use --once or --json")
+            else:
+                stale.append((row, scan))
+        # A walk cut short by a peer gets first turn. Otherwise rotate by last attempt.
+        stale.sort(key=lambda pair: (not pair[1].deferred, pair[1].tried_at))
+        for index, (row, scan) in enumerate(stale):
+            if time.perf_counter() < deadline:
+                row.numa = read_residency(row.pid, row.detail.create_time, topology, deadline,
+                                          scan=scan, first_walk=index == 0)
+            else:
+                row.numa = scan.project(topology, "NUMA scan deferred")
 
     def _note_drm_cards(self, cards: list, read: bool) -> None:
         """Remember which DRM cards are integrated GPUs, and, when this collector doesn't read DRM processes

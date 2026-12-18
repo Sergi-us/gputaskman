@@ -200,6 +200,7 @@ Ascend container and PID-namespace behavior is not validated.
 | Device totals, load, temperature, power, clocks | NVML / DRM | NVML / AMD SMI | NVML / AMD SMI |
 | Per-process VRAM | NVML, measured by host PID; in a container, local-owner guesses are separate (`?`) | Matched from the Windows host, marked `*` or `?` | `n/a` |
 | Per-process GPU load | NVML (SM, encoder, decoder) | `n/a` for Linux processes | `n/a` |
+| NUMA placement on NVIDIA C2C | Local process mappings by CPU node and, when visible, the selected GPU's HBM node | — | — |
 | Spill / Paged | Not available (blank) | Windows rows only | Not available |
 | WSL VM total, Windows apps | — | Windows host counters | — |
 | Runtimes, model files, LLM breakdown | `/proc/<pid>/maps`, command line | Same | Same |
@@ -221,6 +222,48 @@ native Linux, and per-process engine load for WSL Linux rows. If either NVML pro
 process's VRAM, that row and the native Linux attributed total are unknown (`null`). Other measured
 rows, device-wide memory, and independently available engine readings are unaffected. Windows host
 rows retain their measured counters.
+
+**Grace Hopper and Grace Blackwell.** On native Linux, when NVML confirms NVLink-C2C for
+the selected GPU, the device panel shows CPU memory capacity per NUMA node. Select a process
+to see its resident mappings in the inspector, or run `gputaskman --once`. For example,
+
+```text
+C2C   CPU capacity N0 478.57 GB   HBM on NUMA node N1
+NUMA resident mappings   CPU RAM N0 298 MB   mapped HBM 256 MB
+```
+
+CPU RAM is GPU-reachable. It includes ordinary process memory. Linux's `/proc/<pid>/numa_maps`
+shows where pages reside but cannot tell which ones the GPU accessed or which hold weights,
+KV cache or experts. Shared pages can appear in several mappings. Mapped HBM can overlap
+NVML's VRAM reading. These counts never increase attributed VRAM or trigger spill warnings.
+
+A contributor checked native Linux arm64 with Pythia-160M on GH200 (R580 and R620),
+GB200 (R595) and GB300 (R620). Touching another 8 GiB of CPU RAM changed the mappings
+while attributed VRAM stayed flat. Only the R620 GH200 exposed HBM as a NUMA node in
+these runs. Binding 256 MiB there changed mapped HBM from zero to 256 MiB while NVML
+still reported 730 MiB for that process. On a two-GPU GB200 system the checks covered
+adapter selection, rendering and scan rotation. Multi-GPU systems with visible HBM nodes and
+models with hundreds of GiB of resident CPU memory remain **unvalidated**.
+
+In `--json` and recordings, `c2c.cpu_total_bytes` gives each CPU node's capacity from sysfs.
+`c2c.hbm_status` is `online` when NVML identifies a visible memory-only node for this GPU
+(`hbm_node`), `not_exposed` when no HBM node is visible, or `unknown` when the pairing is
+uncertain. The driver can still report VRAM in all three cases.
+
+Only local process rows have `numa.cpu_bytes` by node and `numa.hbm_bytes` for the selected GPU.
+Zero means a successful scan counted no pages there. An unavailable count is `null`.
+`numa.sampled_at` records the scan time in Unix seconds. A deferred or interrupted scan
+keeps the last verified placement and its age. Five consecutive timeouts when first in line
+clear that placement.
+The TUI and recorder scan the top 25 local rows and rows at or above 2% GPU usage.
+A walk cut short by an earlier one gets priority next time. Other expired readings rotate
+by last attempt. The TUI divides the 150 ms scan budget
+among the GPUs shown. Budgeted scans use a 1 KiB read buffer to limit read-ahead between
+deadline checks, but a single kernel read can still block. A large process can exceed the remaining time on every attempt
+and never show a reading. Use `--once` or `--json` for all local rows without a deadline.
+`reason` explains failed or deferred readings. `gputaskman diff` and `gputaskman replay` show
+recorded C2C and per-process NUMA placement separately from measured VRAM. Unresolved host PIDs
+never supply a local `/proc` path. Systems without confirmed C2C omit both sections.
 
 **Containers** (Docker, Kubernetes, rented GPU boxes) need one more step: NVML reports *host*
 PIDs, which mean nothing in the container's `/proc`, and the container cannot see the host PID of
@@ -1420,7 +1463,7 @@ opt-in mode. Until then, unknown apps show their observable runtime DLLs, VRAM, 
 validated path arguments; recognized AI runtimes can also show installed candidates.
 Reading model names out of another process's memory is deliberately not done.
 
-Identification is designed to stay cheap. Measured on one Windows machine:
+Identification is designed to stay cheap. Unless specified, timings are from one Windows machine.
 
 | Probe | Cost | Used |
 |---|---|---|
@@ -1432,6 +1475,8 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Windows MCDM discovery and counters | GB300 plus RTX PRO 6000, Windows 11 ARM64, driver 621.21. KMT enumeration, type, PCI and close took 1.18 ms first, 0.064 ms median over 30 warm reads. PDH open, prime and close took 1.15 ms median and sampling took 4.65 ms median | KMT only when NVML finds a missing MCDM adapter, at discovery and every 5 s in the TUI. One PDH query per matched collector, sampled each refresh |
 | NVML C2C mode | Same GB300 and driver, 30 warm reads. Median 0.013 ms on Windows and 0.006 ms in WSL2 | Once per refresh for the selected NVIDIA GPU with matched telemetry on Windows or WSL2 |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
+| Linux C2C detection | Without C2C (RTX 5080, R620): 0.36 ms first call, 0.004 ms median in 30 warm calls. With C2C and sysfs discovery: 1.54–4.04 ms first call, 0.37–1.17 ms warm median (1.38 ms max in 30 reads per system across GH200 9–18 sysfs nodes on R580/R620, GB200 34 nodes on R595, GB300 34 nodes on R620) | Once per native Linux NVIDIA collector |
+| Linux C2C `numa_maps` and PID check | Per-process medians of 0.48–5.90 ms with Pythia-160M split across CPU and GPU, 1.91–5.87 ms with another 8 GiB of touched CPU RAM. Max 23.95 ms across 88 reads (11 per case on GH200 R580 and R620, GB200 R595, GB300 R620). Synthetic Linux x86-64 stress test on a Threadripper PRO 7975WX with 4 KiB pages, mapping the same 128 MiB region 1,024 times. Walking the 128 GiB of mappings took 700 ms median across three reads. These shared pages do not represent a 128 GiB model. | Cached for 5 s by PID and start time across GPUs in the TUI. The TUI and recorder share the 150 ms scan budget with process inspection. Partial walks are discarded. When the first walk times out, retries back off from 5 s to 60 s. A blocking kernel read can overrun the deadline. |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |
 | GGUF header, model-store manifests | ms, cached. A split model's parts are joined once per refresh from cached headers, and the joined model is cached until a part changes: `build_view` takes 0.30-0.39 ms (median) with 2 parts and 2.4-2.8 ms with 16 parts, all mapped (synthetic files, three series of 200 runs; Windows 11, Python 3.13) | Once per file / every 60 s |
 | Local API probes | ms, local only | llama-server `/v1/models` only when its model path changes |
@@ -1698,6 +1743,7 @@ downloads are bundled in this repository.
 |---|---|
 | `pdh.py` / `dxgi.py` | Windows counters and adapter enumeration |
 | `linux.py` | Linux backend: NVML adapters and per-process usage, container PID matching, WSL detection, `/dev/dxg` holders |
+| `grace.py` | NUMA node capacities and per-process resident mappings on NVIDIA C2C systems |
 | `drm.py` | AMD, Intel, and Mali on native Linux: sysfs discovery, per-process resident memory/engine time from DRM fdinfo; device readings where available |
 | `wslhost.py` | WSL: interop check, Windows host counter stream, adapter pairing, context matching |
 | `macos.py` | macOS backend: IOKit device stats and per-process GPU time, `footprint` GPU memory poller, libproc memory maps |

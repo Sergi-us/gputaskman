@@ -224,13 +224,46 @@ def _files(b: dict | None, a: dict | None) -> dict:
             "removed": [{"path": p, "sources": sources} for p, sources in fb.items() if p not in fa]}
 
 
-def _proc(b: dict | None, a: dict | None, how: str) -> dict:
+def recorded_nodes(nodes) -> dict:
+    """Keep integer node IDs and their canonical JSON spelling. Bound conversion of untrusted keys."""
+    if not isinstance(nodes, dict):
+        return {}
+    parsed = {}
+    for key, value in nodes.items():
+        if isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", key):
+            key = int(key)
+        if isinstance(key, int) and not isinstance(key, bool) and 0 <= key <= 0x7fffffff:
+            parsed[key] = value
+    return parsed
+
+
+def _numa(b: dict | None, a: dict | None, cb: dict | None = None, ca: dict | None = None) -> dict | None:
+    nb = b.get("numa") if isinstance(b, dict) and isinstance(b.get("numa"), dict) else None
+    na = a.get("numa") if isinstance(a, dict) and isinstance(a.get("numa"), dict) else None
+    if nb is None and na is None:
+        return None
+    cpu_b = recorded_nodes(_get(nb, "cpu_bytes"))
+    cpu_a = recorded_nodes(_get(na, "cpu_bytes"))
+    topo_b = recorded_nodes(cb.get("cpu_total_bytes")) if isinstance(cb, dict) else {}
+    topo_a = recorded_nodes(ca.get("cpu_total_bytes")) if isinstance(ca, dict) else {}
+    node_ids = sorted(cpu_b.keys() | cpu_a.keys() | topo_b.keys() | topo_a.keys())
+    cpu = {str(nid): change(cpu_b.get(nid), cpu_a.get(nid)) for nid in node_ids}
+    hbm_online = ((isinstance(cb, dict) and cb.get("hbm_status") == "online")
+                  or (isinstance(ca, dict) and ca.get("hbm_status") == "online")
+                  or (nb is not None and _finite(nb.get("hbm_bytes")) is not None)
+                  or (na is not None and _finite(na.get("hbm_bytes")) is not None))
+    hbm = change(nb.get("hbm_bytes") if nb else None, na.get("hbm_bytes") if na else None) if hbm_online else None
+    return {"cpu_bytes": cpu, "hbm_bytes": hbm}
+
+
+def _proc(b: dict | None, a: dict | None, how: str, cb: dict | None = None, ca: dict | None = None) -> dict:
     p = a or b or {}
     return {
         "name": _text(p.get("name")), "host": _text(p.get("host")), "match": how,
         "pid_before": _num(_get(b, "pid")), "pid_after": _num(_get(a, "pid")),
         "measured": {k: change(_get(b, k), _get(a, k)) for k in MEASURED},
         "inferred": {"vram_inferred_bytes": change(_get(b, "vram_inferred_bytes"), _get(a, "vram_inferred_bytes"))},
+        "numa": _numa(b, a, cb, ca),
         "runtime": _runtime(b, a),
         "model_files": _files(b, a),
     }
@@ -321,7 +354,8 @@ def diff(before: dict, after: dict) -> dict:
     adapter_check, adapter_note = check_adapter(before, after)
     device = {k: change(before.get(k), after.get(k)) for k, _ in DEVICE if k != "unattributed"}
     device["unattributed"] = change(_unattributed(before), _unattributed(after))
-    procs = [_proc(b, a, how) for b, a, how in match(before["processes"], after["processes"])]
+    procs = [_proc(b, a, how, before.get("c2c"), after.get("c2c"))
+             for b, a, how in match(before["processes"], after["processes"])]
     procs.sort(key=_size, reverse=True)
     taken_b, taken_a = _finite(before.get("taken")), _finite(after.get("taken"))
     delta = taken_a - taken_b if taken_b is not None and taken_a is not None else None
@@ -360,6 +394,10 @@ def _changed(p: dict) -> bool:
     if any(_moved(c) for c in p["measured"].values()):
         return True
     if _moved(p["inferred"]["vram_inferred_bytes"]):
+        return True
+    numa = p.get("numa")
+    if numa and (any(_moved(c) for c in numa["cpu_bytes"].values())
+                 or (numa["hbm_bytes"] is not None and _moved(numa["hbm_bytes"]))):
         return True
     r = p["runtime"]
     # Remainder segments follow the measured total, so they move with every sample; apply the same threshold.
@@ -424,6 +462,19 @@ def to_text(d: dict) -> str:
         if _moved(inf):
             detail.append(f"  inferred VRAM (WSL context match)  {_gb(inf['before'])} -> {_gb(inf['after'])}"
                           f"  {_signed(inf['delta'])}")
+        numa = p.get("numa")
+        if numa:
+            for node, c in numa["cpu_bytes"].items():
+                if _moved(c) and (paired or any(abs(v) >= NOISE for v in (c["before"], c["after"])
+                                                if isinstance(v, (int, float)))):
+                    detail.append(f"  NUMA CPU RAM N{node} (ordinary RAM included, not GPU-access proof)  "
+                                  f"{_gb(c['before'])} -> {_gb(c['after'])}  {_signed(c['delta'])}")
+            hbm = numa["hbm_bytes"]
+            if hbm is not None and _moved(hbm) and (
+                    paired or any(abs(v) >= NOISE for v in (hbm["before"], hbm["after"])
+                                  if isinstance(v, (int, float)))):
+                detail.append(f"  NUMA mapped HBM (may overlap NVML VRAM)  {_gb(hbm['before'])} -> "
+                              f"{_gb(hbm['after'])}  {_signed(hbm['delta'])}")
         r = p["runtime"]
         if r:
             n = r["n_ctx"]

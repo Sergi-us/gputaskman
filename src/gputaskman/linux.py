@@ -18,6 +18,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 from .dxgi import VENDOR_NVIDIA, Adapter
+from .grace import C2CTopology, topology
 from .pdh import AdapterGpu, ProcGpu
 
 try:
@@ -320,6 +321,24 @@ class LinuxCounters:
             self._devices = _nvml_devices()
         except Exception:
             self._devices = []
+
+    def c2c_topology(self, key: int) -> C2CTopology | None:
+        """Probe once for the selected adapter. Never pair by index or by GPU name."""
+        matches = [h for k, h in self._devices if k == key]
+        if self.wsl or not key or len(matches) != 1:
+            return None
+        h = matches[0]
+        try:
+            if pci_key(_bus_id(h)) != key or N.nvmlDeviceGetC2cModeInfoV(h).isC2cEnabled != 1:
+                return None
+        except Exception:  # Older drivers or bindings without the C2C query.
+            return None
+        try:
+            raw = N.nvmlDeviceGetNumaNodeId(h)
+            node = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+        except Exception:
+            node = None
+        return topology(node)
 
     @staticmethod
     def _processes(fn, h) -> tuple[list, Exception | None]:
