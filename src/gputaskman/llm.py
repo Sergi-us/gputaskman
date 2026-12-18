@@ -1415,7 +1415,7 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.offload = parse_vllm_offload(d.cmdline, source="process")
     elif d.vllm_role == "worker" and parent_cmdline:
         v.offload = parse_vllm_offload(parent_cmdline, source="parent")
-    elif not d.vllm_role and not (server and server.kind == "vllm"):
+    elif not d.vllm_pipeline_worker and not d.vllm_role and not (server and server.kind == "vllm"):
         v.offload = parse_llama_offload(d.cmdline, total_layers=main.n_layers if main and main.n_layers else None)
     if v.offload and v.offload.runtime == "vllm":
         if v.offload.source == "parent":
