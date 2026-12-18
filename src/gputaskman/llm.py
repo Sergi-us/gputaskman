@@ -868,7 +868,13 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
     that is not measured, so what the process holds there is unknown.
     `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
-    v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
+    # A pipeline worker may inherit the launcher's arguments. Keep independent model files,
+    # but don't interpret those arguments or a log as this worker's llama.cpp configuration.
+    if d.vllm_pipeline_worker:
+        flags, log_path = {}, None
+    else:
+        flags = parse_flags(d.cmdline)
+    v = LlmView(flags=flags, server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
         v.notes.append(note)

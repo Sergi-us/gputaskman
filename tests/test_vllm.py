@@ -592,6 +592,7 @@ class VllmTests(unittest.TestCase):
         # The server command may omit the pipeline size. Even a single exclusive port is insufficient.
         mapped = MappedModel("weights.safetensors", 1024, None, False)
         for name, cmd, models in (("VLLM::Worker_PP0", LAUNCH + ["--log-file", "server.log"], []),
+                                  ("VLLM::Worker_PP0", LAUNCH + ["--log-file", "/server.log", "-c", "512"], [mapped]),
                                   ("python", ["VLLM::Worker_PP1_TP0"], [mapped])):
             for listener_pid in (10, 30):
                 with self.subTest(name=name, cmd=cmd, listener_pid=listener_pid):
@@ -609,6 +610,7 @@ class VllmTests(unittest.TestCase):
                         self.assertIsNone(row.llm.server)
                         self.assertIsNone(row.llm.server_source)
                         self.assertEqual(row.llm.other_files, [mapped])
+                        self.assertEqual(row.llm.flags, {})
                     else:
                         self.assertIsNone(row.llm)
 
