@@ -718,6 +718,31 @@ class CliTests(unittest.TestCase):
         os.remove(self.path)
 
 
+class ReplayHardeningTests(unittest.TestCase):
+    def test_overflowing_timestamp_gap_is_rejected_for_timed_playback(self):
+        taken = [-1e308, 1e308]
+        self.assertFalse(_timed(taken))
+        with self.assertRaises(ValueError):
+            Playback(2, taken, timed=True)
+
+    def test_pid_sanitizes_control_chars_and_rejects_non_scalar_values(self):
+        rows, _ = process_rows(snap(processes=[
+            proc(pid="\x1b[2J123\r\n", name="ansi"),
+            proc(pid="\x1b\r\n", name="ctrl-only"),
+            proc(pid=True, name="bool-pid"),
+            proc(pid={"bad": 1}, name="dict-pid", host="windows"),
+            proc(pid=[1, 2], name="list-pid", host="nvml"),
+            proc(pid=42, name="int-pid"),
+        ]))
+        by_name = {row[1]: row[0] for row in rows}
+        self.assertEqual(by_name["ansi"], "[2J123")
+        self.assertEqual(by_name["ctrl-only"], "?")
+        self.assertEqual(by_name["bool-pid"], "?")
+        self.assertEqual(by_name["dict-pid"], "W:?")
+        self.assertEqual(by_name["list-pid"], "H:?")
+        self.assertEqual(by_name["int-pid"], "42")
+
+
 def _view(count=1, taken=None, timed=False, gpus=1):
     """A recording-shaped object for describe(); it does not open a file."""
     class View:

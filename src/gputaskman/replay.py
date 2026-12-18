@@ -132,7 +132,7 @@ class Playback:
             previous = None
             for raw in self.taken:
                 value = _number(raw)
-                if value is None or (previous is not None and value <= previous):
+                if value is None or (previous is not None and (value <= previous or not math.isfinite(value - previous))):
                     raise ValueError("recorded timing needs strictly increasing timestamps")
                 previous = value
 
@@ -729,7 +729,7 @@ def _timed(taken: list[float | None]) -> bool:
         return False
     for raw in taken[1:]:
         value = _number(raw)
-        if value is None or value <= previous:
+        if value is None or value <= previous or not math.isfinite(value - previous):
             return False
         previous = value
     return True
@@ -953,7 +953,12 @@ def _notes(snapshot: dict) -> list[str]:
 def _pid(proc: dict) -> str:
     host = proc.get("host")
     pid = proc.get("pid")
-    label = "?" if pid is None else str(pid)
+    if isinstance(pid, int) and not isinstance(pid, bool):
+        label = str(pid)
+    elif isinstance(pid, str):
+        label = _plain(pid) or "?"
+    else:
+        label = "?"
     if host == "windows":
         return f"W:{label}"
     if host in ("outside", "nvml"):

@@ -10,6 +10,7 @@ import stat
 import sys
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 import psutil
 
@@ -119,6 +120,23 @@ class MappedModel:
         return {"mapped": "in use (mapped)", "cmdline": "launch arg", "api": "reported (api)"}.get(how, how)
 
 
+class VllmRole(StrEnum):
+    """Process signatures, not evidence of model residency or listener ownership."""
+
+    NONE = ""
+    SERVER = "server"
+    WORKER = "worker"
+    PIPELINE_WORKER = "pipeline-worker"
+
+    @property
+    def is_worker(self) -> bool:
+        return self in (VllmRole.WORKER, VllmRole.PIPELINE_WORKER)
+
+    @property
+    def allows_discovery(self) -> bool:
+        return self in (VllmRole.SERVER, VllmRole.WORKER)
+
+
 def _is_diffusion_cmdline(cmd: list[str]) -> bool:
     return any(arg == "--diffusion-model" or arg.startswith("--diffusion-model=") for arg in cmd)
 
@@ -151,7 +169,7 @@ class ProcDetail:
 
     @property
     def is_diffusion(self) -> bool:
-        return _is_diffusion_cmdline(self.cmdline)
+        return _is_diffusion_cmdline(self.cmdline) and not self.vllm_role.is_worker
 
     def launch_labels(self) -> list[str]:
         labels = []
@@ -166,29 +184,30 @@ class ProcDetail:
 
     @property
     def vllm_pipeline_worker(self) -> bool:
-        return bool(_VLLM_PP_WORKER.fullmatch(self.name)
-                    or (self.cmdline and _VLLM_PP_WORKER.fullmatch(self.cmdline[0])))
+        return self.vllm_role is VllmRole.PIPELINE_WORKER
 
     @property
-    def vllm_role(self) -> str:
-        """A signature for local API discovery, not evidence of model residency."""
-        if self.vllm_pipeline_worker:
-            return ""  # The title establishes a distributed layout even if inherited launch flags omit it.
-        if any(_VLLM_WORKER.fullmatch(s) for s in (self.name, *self.cmdline[:1])):
-            return "worker"
+    def vllm_role(self) -> VllmRole:
+        """Worker titles take precedence over an inherited server command line."""
         cmd = self.cmdline
+        if _VLLM_PP_WORKER.fullmatch(self.name) or (cmd and _VLLM_PP_WORKER.fullmatch(cmd[0])):
+            return VllmRole.PIPELINE_WORKER
+        if _VLLM_WORKER.fullmatch(self.name) or (cmd and _VLLM_WORKER.fullmatch(cmd[0])):
+            return VllmRole.WORKER
+        if not cmd:
+            return VllmRole.NONE
         names = [arg.replace("\\", "/").rsplit("/", 1)[-1] for arg in cmd[:2]]
         if len(cmd) >= 2 and names[0] in ("vllm", "vllm.exe") and cmd[1] == "serve":
-            return "server"
-        if names and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", names[0]):
+            return VllmRole.SERVER
+        if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", names[0]):
             if len(cmd) >= 3 and names[1] in ("vllm", "vllm.exe") and cmd[2] == "serve":
-                return "server"
+                return VllmRole.SERVER
             args = cmd[1:]
             while args and args[0] in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
                 args = args[1:]
             if args[:2] == ["-m", "vllm.entrypoints.openai.api_server"]:
-                return "server"
-        return ""
+                return VllmRole.SERVER
+        return VllmRole.NONE
 
     @property
     def vllm_ambiguous(self) -> bool:
@@ -816,8 +835,10 @@ class ProcInspector:
             if _is_model_file(ext, size, gg, store):
                 models[file_key(path)] = make_model(path, size, m.rss, gg, "mapped", store)
         d.runtimes = _match_runtimes(dlls)
-        torch_owns = _torch_handles(d.cmdline, "PyTorch" in d.runtimes)
-        for path in _models_from_cmdline(d.cmdline, d.pid, set(_TORCH_FLAGS) if torch_owns else None):
+        # A worker can inherit the server's model arguments. Only its own mappings corroborate files.
+        cmd = [] if d.vllm_role.is_worker else d.cmdline
+        torch_owns = _torch_handles(cmd, "PyTorch" in d.runtimes)
+        for path in _models_from_cmdline(cmd, d.pid, set(_TORCH_FLAGS) if torch_owns else None):
             key = file_key(path)
             if key in models:
                 models[key].add_source("cmdline")
@@ -827,14 +848,15 @@ class ProcInspector:
                 except OSError:
                     continue
                 models[key] = make_model(path, size, None, is_gguf(path), "cmdline")
-        for model in _models_from_path_args(d, _TORCH_FLAGS if torch_owns else ()):
+        hints = _models_from_path_args(d, _TORCH_FLAGS if torch_owns else ()) if cmd else []
+        for model in hints:
             key = file_key(model.path)
             if key in models:
                 models[key].add_source("path-arg")
             else:
                 models[key] = model
-        d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
-        d.torch_arg = _apply_torch(models, d.cmdline, d.pid, "PyTorch" in d.runtimes)
+        d.mlx_arg = _apply_mlx(models, cmd, d.pid, "MLX" in d.runtimes)
+        d.torch_arg = _apply_torch(models, cmd, d.pid, "PyTorch" in d.runtimes)
         d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
         ai = any(r in AI_RUNTIMES for r in d.runtimes)
         d.candidates = installed_models(d.exe) if ai and not d.has_model_evidence else []
@@ -869,7 +891,7 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
             return k
     if any(m.has_model_evidence and m.kind_hint == "decision model" for m in d.models):
         return "decision?"
-    if d.vllm_pipeline_worker or d.vllm_role or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
+    if d.vllm_role is not VllmRole.NONE or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
         return "LLM"
     if d.foundry_local:
         return "AI"

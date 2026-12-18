@@ -21,7 +21,7 @@ from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
 from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
-from .procinfo import AI_KINDS, ProcDetail, ProcInspector, classify
+from .procinfo import AI_KINDS, ProcDetail, ProcInspector, VllmRole, classify
 from .tcc import TccAdapter, TccCounters, _pci_identity, tcc_adapters
 from .telemetry import DeviceTelemetry
 
@@ -362,43 +362,8 @@ class Collector:
         self._own_start = time.time()  # our NVML context is created now, not when the process started
         self._host_restarted = time.time()
 
-    def _parent_ports(self, pid: int, depth: int = 2, *, vllm: bool = False) -> list[int]:
+    def _parent_ports(self, pid: int, depth: int = 2) -> list[int]:
         d = self.inspector.get(pid)
-        if vllm:
-            d.parents = []
-            candidates = []
-            try:
-                p = psutil.Process(pid)
-                if not d.create_time or p.create_time() != d.create_time or d.vllm_ambiguous:
-                    return []
-                child_start = d.create_time
-                seen = {pid}
-                for _ in range(depth):
-                    p = p.parent()
-                    if p is None:
-                        break
-                    parent = self.inspector.get(p.pid)
-                    if p.pid in seen or not parent.create_time or parent.create_time != p.create_time():
-                        return []
-                    if parent.create_time > child_start:
-                        return []
-                    if not parent.vllm_role:
-                        break
-                    if parent.vllm_ambiguous:
-                        return []
-                    seen.add(p.pid)
-                    d.parents.append(p.pid)
-                    child_start = parent.create_time
-                    ports = self.inspector.exclusive_ports(p.pid)
-                    if parent.ports and set(parent.ports) != set(ports):
-                        return []  # a shared listener cannot identify a server
-                    if parent.vllm_role == "worker" and ports:
-                        return []
-                    if parent.vllm_role == "server":
-                        candidates.extend(ports)
-                return candidates if len(candidates) == 1 else []
-            except (psutil.Error, OSError):
-                return []
         if d.parents is None:
             d.parents = []
             try:
@@ -418,38 +383,47 @@ class Collector:
             return counters.pdh
         return counters
 
-    def _vllm_parent_cmdline(self, pid: int, depth: int = 2) -> list[str] | None:
-        """Verified unambiguous parent vLLM server launch cmdline for a worker process, or None."""
-        d = self.inspector.get(pid)
-        if d.vllm_role != "worker" or not d.create_time or d.vllm_ambiguous:
-            return None
-        servers: list[list[str]] = []
+    def _vllm_parents(self, d: ProcDetail, depth: int = 2) -> list[ProcDetail]:
+        """Verify ancestry once per sample. Listener ownership is a separate check."""
+        if not d.create_time:
+            return []
+        parents = []
         try:
-            p = psutil.Process(pid)
+            p = psutil.Process(d.pid)
             if p.create_time() != d.create_time:
-                return None
+                return []
             child_start = d.create_time
-            seen = {pid}
+            seen = {d.pid}
             for _ in range(depth):
                 p = p.parent()
                 if p is None:
                     break
                 parent = self.inspector.get(p.pid)
                 if p.pid in seen or not parent.create_time or parent.create_time != p.create_time():
-                    return None
+                    return []
                 if parent.create_time > child_start:
-                    return None
-                if not parent.vllm_role:
+                    return []
+                if not parent.vllm_role.allows_discovery:
                     break
                 if parent.vllm_ambiguous:
-                    return None
+                    return []
                 seen.add(p.pid)
                 child_start = parent.create_time
-                if parent.vllm_role == "server":
-                    servers.append(parent.cmdline)
+                parents.append(parent)
         except (psutil.Error, OSError):
-            return None
-        return servers[0] if len(servers) == 1 else None
+            return []
+        return parents
+
+    def _vllm_parent_ports(self, parents: list[ProcDetail]) -> list[int]:
+        candidates = []
+        for parent in parents:
+            ports = self.inspector.exclusive_ports(parent.pid)
+            if set(parent.ports) != set(ports):
+                return []  # a shared listener cannot identify a server
+            if parent.vllm_role is not VllmRole.SERVER and ports:
+                return []
+            candidates.extend(ports)
+        return candidates if len(candidates) == 1 else []
 
     def sample(self) -> Snapshot:
         per_luid, adapters = self.counters.sample()
@@ -679,36 +653,43 @@ class Collector:
                 row.handy = inspect_handy(row.detail.create_time)
             if not _llm_wanted(row, separate_vram):
                 continue
-            pipeline_worker = row.detail.vllm_pipeline_worker
-            if pipeline_worker and not row.detail.has_model_evidence:
+            role = row.detail.vllm_role
+            if role is VllmRole.PIPELINE_WORKER and not row.detail.has_model_evidence:
                 continue  # A pipeline rank alone labels the row without enabling model or log discovery.
             ports = self.inspector.exclusive_ports(row.pid)
             foundry = row.detail.foundry_local
             key = None if foundry else api_key(row.detail.cmdline)
-            vllm = bool(row.detail.vllm_role)
-            kind = "foundry-local" if foundry else "vllm" if vllm else None
+            kind = "foundry-local" if foundry else "vllm" if role.allows_discovery else None
             own_origin = ("process", row.pid, row.detail.create_time)
-            if pipeline_worker:
+            parents = []
+            parent_cmdline = None
+            if role is VllmRole.PIPELINE_WORKER:
                 ports, parent_ports = [], []  # Even with mapped files, skip generic API probes.
             elif foundry:
                 parent_ports = []
                 if (not row.detail.create_time or len(ports) != 1
                         or set(ports) != set(row.detail.ports)):
                     ports = []
-            elif vllm and (row.detail.vllm_ambiguous or len(ports) > 1 or
-                         set(ports) != set(row.detail.ports)):
-                ports = []
-                parent_ports = []
+            elif role is VllmRole.NONE:
+                parent_ports = self._parent_ports(row.pid)
+                parents = [self.inspector.get(pid) for pid in row.detail.parents or []]
+            elif role.allows_discovery and not row.detail.vllm_ambiguous:
+                valid_ports = len(ports) <= 1 and set(ports) == set(row.detail.ports)
+                if valid_ports or role is VllmRole.WORKER:
+                    parents = self._vllm_parents(row.detail)
+                if role is VllmRole.WORKER:
+                    servers = [p for p in parents if p.vllm_role is VllmRole.SERVER]
+                    if len(servers) == 1:
+                        parent_cmdline = servers[0].cmdline
+                parent_ports = self._vllm_parent_ports(parents) if valid_ports else []
+                if not valid_ports or (ports and parent_ports):
+                    ports, parent_ports = [], []
             else:
-                parent_ports = self._parent_ports(row.pid, vllm=vllm)
-            if vllm and ports and parent_ports:
-                ports, parent_ports = [], []  # two possible server processes: do not pick one
-            parent_origin = ("parent", tuple((pid, self.inspector.get(pid).create_time)
-                                            for pid in row.detail.parents or []))
+                ports, parent_ports = [], []
+            parent_origin = ("parent", tuple((p.pid, p.create_time) for p in parents))
             # A llama-server with --sleep-idle-seconds must not see /slots polls, or it never unloads (#141).
             own_sleep = sleep_idle_enabled(row.detail.cmdline)
-            parent_sleep = any(sleep_idle_enabled(self.inspector.get(pid).cmdline)
-                               for pid in row.detail.parents or [])
+            parent_sleep = any(sleep_idle_enabled(p.cmdline) for p in parents)
             own = self.prober.get(ports, key, kind=kind, origin=own_origin, sleep_idle=own_sleep)
             host = self.prober.get(parent_ports, kind=kind, origin=parent_origin, sleep_idle=parent_sleep)
             log = ollama_log_path() if row in ollama_runners and len(ollama_runners) == 1 else None
@@ -719,7 +700,6 @@ class Collector:
             # An integrated GPU holds system RAM: it is no peer in a split.
             other_vram, other_gpus, unread, unknown = (self._other_gpu_vram(per_luid, luid, row.pid, adapters)
                                                        if separate_vram else (0, 0, 0, 0))
-            parent_cmdline = self._vllm_parent_cmdline(row.pid) if row.detail.vllm_role == "worker" else None
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,

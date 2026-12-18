@@ -1279,16 +1279,21 @@ Parent-PID lookup currently helps find Ollama/LM Studio and local vLLM APIs; it 
 ownership graph for shared Windows services.
 
 For vLLM, `vllm serve`, `python -m vllm.entrypoints.openai.api_server`, `VLLM::EngineCore`,
-`VLLM::Worker` and `VLLM::Worker_TP<n>` are detection hints, not loading evidence. An inherited launch command
-also works without process titles. Worker discovery checks at most two live ancestors, their
-creation times and their signatures. Only one exclusively owned listening port on one recognized
+`VLLM::Worker` and `VLLM::Worker_TP<n>` are detection hints, not loading evidence. Without a worker
+title, the launch command can still identify a server. An exact worker title takes precedence:
+inherited arguments do not confirm mapped files, select models, set llama.cpp context sizes or
+trigger log reads. The worker's own mapped files remain visible.
+
+Worker discovery checks at most two live ancestors, their creation times and their signatures
+once per sample. One verified server can supply launch settings even without a usable API.
+Only one exclusively owned listening port on one recognized
 server is accepted; shared/multiple listeners, unrelated or inaccessible ancestry and explicit
-distributed/data-parallel options give no association. There is no port scanning or matching by
+distributed/data-parallel options give no API association. There is no port scanning or matching by
 model name. Processes outside the visible PID namespace are not linked to local servers.
 
 An exact `VLLM::Worker_PP<n>` or `VLLM::Worker_PP<n>_TP<m>` process name or `argv[0]` marks a
 pipeline-parallel worker as `LLM`. The title gives no evidence of model residency. For these
-titles the monitor skips automatic API discovery even when the launch command omits the
+titles the monitor skips automatic API discovery and parent settings even when the launch command omits the
 pipeline size. JSON explains this in `llm.notes` when independent evidence supports a
 breakdown and in `vllm_note` otherwise. Process identity is cached, so a title set after
 the first sample may require a fresh run. The [rank order](https://github.com/vllm-project/vllm/blob/bbeefbde4d0914d96e92674cce4458e0bcce4b22/vllm/v1/executor/multiproc_executor.py#L1307-L1321)

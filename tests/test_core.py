@@ -2543,6 +2543,27 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(store_name(str(Path(root, "blobs", f"sha256-{digest}"))), "mixed:latest")
             self.assertEqual(set(ollama_names(root)), {digest})
 
+    def test_lmstudio_dirs_ignores_non_string_or_blank_downloads_folder(self):
+        import gputaskman.stores as stores
+
+        for bad in (123, True, ["not", "a", "path"], {"path": "/models"}, "   "):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as home:
+                settings = Path(home, ".lmstudio", "settings.json")
+                settings.parent.mkdir(parents=True)
+                settings.write_text(json.dumps({"downloadsFolder": bad}), encoding="utf-8")
+                with patch("os.path.expanduser", return_value=home), patch.object(stores, "_lms_cache", None):
+                    dirs = stores.lmstudio_dirs()
+                expected = [
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".lmstudio", "models"))),
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".cache", "lm-studio", "models"))),
+                ]
+                self.assertEqual(dirs, expected)
+
+    def test_store_name_matches_filesystem_root_lmstudio_dir(self):
+        fs_root = os.path.abspath(os.sep)
+        path = os.path.join(fs_root, "lmstudio-community", "Qwen3-GGUF", "Qwen3-Q4_K_M.gguf")
+        self.assertEqual(store_name(path, [os.path.normcase(fs_root)]), "lmstudio-community/Qwen3-GGUF")
+
     def test_runtime_api_normalization(self):
         v1 = {"models": [
             {"type": "decision", "key": "laya", "decision_type": "laya", "quantization": {"name": "Q8_0"},
