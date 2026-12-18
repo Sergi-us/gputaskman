@@ -22,7 +22,7 @@ from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
 from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
-from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
+from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, offload_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
 from .procinfo import VLLM_PIPELINE_NOTE
 from .recovery import LiveCollectors
@@ -1048,6 +1048,8 @@ class GpuTaskManager(App):
                 legend.append(f"{x.label} {gb(x.bytes)}", style="bold" if x.exact else "")
                 legend.append("  ")
             out.append(legend)
+            if offload_line := offload_text(v.offload):
+                out.append(Text(offload_line, style="cyan"))
             if v.log:
                 out.append(Text(LOG_HISTORY_LABEL, style="green"))
                 out.append(Text("\n".join(log_buffer_text(record, r.detail.create_time) for record in v.log)))

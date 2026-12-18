@@ -416,6 +416,39 @@ class Collector:
                 pass
         return [port for ppid in d.parents for port in self.inspector.exclusive_ports(ppid)]
 
+    def _vllm_parent_cmdline(self, pid: int, depth: int = 2) -> list[str] | None:
+        """Verified unambiguous parent vLLM server launch cmdline for a worker process, or None."""
+        d = self.inspector.get(pid)
+        if d.vllm_role != "worker" or not d.create_time or d.vllm_ambiguous:
+            return None
+        servers: list[list[str]] = []
+        try:
+            p = psutil.Process(pid)
+            if p.create_time() != d.create_time:
+                return None
+            child_start = d.create_time
+            seen = {pid}
+            for _ in range(depth):
+                p = p.parent()
+                if p is None:
+                    break
+                parent = self.inspector.get(p.pid)
+                if p.pid in seen or not parent.create_time or parent.create_time != p.create_time():
+                    return None
+                if parent.create_time > child_start:
+                    return None
+                if not parent.vllm_role:
+                    break
+                if parent.vllm_ambiguous:
+                    return None
+                seen.add(p.pid)
+                child_start = parent.create_time
+                if parent.vllm_role == "server":
+                    servers.append(parent.cmdline)
+        except (psutil.Error, OSError):
+            return None
+        return servers[0] if len(servers) == 1 else None
+
     def sample(self) -> Snapshot:
         per_luid, adapters = self.counters.sample()
         luid = self.adapter.luid if self.adapter else (next(iter(per_luid), 0))
@@ -659,12 +692,14 @@ class Collector:
             # An integrated GPU (where shared memory is not spill) holds system RAM: it is no peer in a split.
             other_vram, other_gpus, unread, unknown = (self._other_gpu_vram(per_luid, luid, row.pid, adapters)
                                                        if snap.shared_is_spill else (0, 0, 0, 0))
+            parent_cmdline = self._vllm_parent_cmdline(row.pid) if row.detail.vllm_role == "worker" else None
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
                                  server_source="process" if own else "parent" if host else None,
                                  other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread,
-                                 unknown_gpus=unknown, vram_free=snap.vram_free, vram_total=snap.vram_total)
+                                 unknown_gpus=unknown, vram_free=snap.vram_free, vram_total=snap.vram_total,
+                                 parent_cmdline=parent_cmdline)
             locked = None if own else self.prober.locked_port(ports, key, kind=kind, origin=own_origin)
             if locked:
                 why = ("rejected the key from the launch arguments" if key else
