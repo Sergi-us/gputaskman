@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -293,7 +294,7 @@ class VllmTests(unittest.TestCase):
                 with self.subTest(name=name, cmd=cmd):
                     d = ProcDetail(10, name, cmdline=cmd, runtimes=["PyTorch", "CUDA"])
                     self.assertEqual(classify(d, {}), "LLM")
-                    self.assertEqual(d.vllm_role, "")  # no server association, even with inherited arguments
+                    self.assertEqual(d.vllm_role, "pipeline-worker")
                     self.assertFalse(d.has_model_evidence)
 
     def test_models_are_full_identifiers_only(self):
@@ -623,6 +624,56 @@ class VllmTests(unittest.TestCase):
                         self.assertIsNone(row.llm)
                         self.assertNotIn("llm", item)
                         self.assertIn("API discovery skipped", item["vllm_note"])
+
+    def test_worker_launch_arguments_are_not_llama_settings(self):
+        inherited = LAUNCH + ["--log-file", os.path.abspath("launcher.log"), "-c", "512", "--no-kv-offload",
+                              "--cpu-offload-gb", "4"]
+        for name in ("VLLM::EngineCore", "VLLM::Worker", "VLLM::Worker_TP0"):
+            with self.subTest(name=name), patch("gputaskman.llm.parse_load_log") as log:
+                d = ProcDetail(10, name, cmdline=inherited)
+                view = build_view(d, 512 * MiB, 0, None)
+                log.assert_not_called()
+                self.assertEqual(view.flags, {})
+                self.assertIsNone(view.n_ctx)
+                self.assertIsNone(view.offload)
+
+    def test_inherited_model_argument_is_not_worker_model_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.safetensors")
+            with open(path, "wb") as f:
+                f.truncate(4 * MiB)
+            for name in ("VLLM::Worker_TP0", "VLLM::Worker_PP0"):
+                with self.subTest(name=name):
+                    d = ProcDetail(10, name, cmdline=LAUNCH + ["--model", path, "--diffusion-model", path])
+                    inspector = ProcInspector()
+                    with patch("gputaskman.procinfo._memory_maps", return_value=[]):
+                        inspector.scan(d)
+                    self.assertFalse(d.has_model_evidence)
+                    self.assertEqual(classify(d, {}), "LLM")
+                    maps = [SimpleNamespace(path=path, rss=1), SimpleNamespace(path="libtorch_cpu.so", rss=0)]
+                    with patch("gputaskman.procinfo._memory_maps", return_value=maps):
+                        inspector.scan(d)
+                    self.assertEqual([(m.path, m.sources) for m in d.models], [(path, ["mapped"])])
+
+    def test_pipeline_parent_cannot_link_a_worker_to_a_server(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=3),
+                   20: ProcDetail(20, "VLLM::Worker_PP0", cmdline=LAUNCH, create_time=2),
+                   30: ProcDetail(30, "python", cmdline=LAUNCH + ["--cpu-offload-gb", "8"], create_time=1)}
+        with patch("gputaskman.llm.probe_server") as probe:
+            _, snap = self.sample(details, {30: [8000]}, {10: 20, 20: 30})
+        probe.assert_not_called()
+        self.assertIsNone(snap.procs[0].llm.offload)
+
+    def test_ambiguous_listeners_do_not_hide_verified_parent_settings(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2),
+                   20: ProcDetail(20, "python", cmdline=LAUNCH + ["--cpu-offload-gb", "8"], create_time=1)}
+        nodes = chain(details, {10: 20})
+        with patch("gputaskman.llm.probe_server") as probe:
+            _, snap = self.sample(details, {20: [8000, 8001]}, {}, nodes=nodes)
+        probe.assert_not_called()
+        nodes[10].parent.assert_called_once_with()
+        self.assertEqual(snap.procs[0].llm.offload.source, "parent")
+        self.assertEqual(snap.procs[0].llm.offload.cpu_offload_gb, 8)
 
     def test_unclear_ancestry_or_listeners_never_probe(self):
         for reason in ("two servers", "shared port", "two ports", "unrelated parent",
