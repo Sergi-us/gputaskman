@@ -20,7 +20,7 @@ from gputaskman.collector import Collector, Snapshot
 from gputaskman.llm import (UNAUTHORIZED, ServerInfo, ServerProber, TokenSample, build_view, probe_server, vllm_metrics,
                             vllm_models, vllm_rate_text, vllm_token_counters, vllm_token_rates)
 from gputaskman.pdh import AdapterGpu, ProcGpu
-from gputaskman.procinfo import ProcDetail, ProcInspector, classify
+from gputaskman.procinfo import MappedModel, ProcDetail, ProcInspector, classify
 from gputaskman.report import to_dict, to_text
 from gputaskman.record import make_sample
 from gputaskman.vllm_endpoints import EndpointSampler, endpoint_mappings
@@ -268,7 +268,14 @@ class VllmTests(unittest.TestCase):
             ("VLLM::Worker_TP0-extra", [], ""),
             ("VLLM::EngineCore_DP0", [], ""),
             ("VLLM::Worker_DP0_TP0", [], ""),
-            ("VLLM::Worker_PP0_TP0", [], ""),
+            ("VLLM::Worker_PP", [], ""),
+            ("VLLM::Worker_PP-1", [], ""),
+            ("VLLM::Worker_PP\uff10", [], ""),
+            ("VLLM::Worker_PP0_TP", [], ""),
+            ("VLLM::Worker_TP0_PP1", [], ""),
+            ("VLLM::Worker_DP0_PP0_TP1", [], ""),
+            ("python", ["VLLM::Worker_PP0_TP1-extra"], ""),
+            ("python", ["python", "VLLM::Worker_PP0"], ""),
             ("VLLM::APIServer_0", [], ""),
             ("vllm-helper", [], ""),
         ]
@@ -277,6 +284,15 @@ class VllmTests(unittest.TestCase):
                 d = ProcDetail(10, name, cmdline=cmd)
                 self.assertEqual(d.vllm_role, role)
                 self.assertEqual(classify(d, {}), "LLM" if role else "app")
+
+    def test_pipeline_worker_titles_only_classify(self):
+        for title in ("VLLM::Worker_PP0", "VLLM::Worker_PP12", "VLLM::Worker_PP0_TP0", "VLLM::Worker_PP1_TP12"):
+            for name, cmd in ((title, []), ("python", [title]), (title, LAUNCH)):
+                with self.subTest(name=name, cmd=cmd):
+                    d = ProcDetail(10, name, cmdline=cmd, runtimes=["PyTorch", "CUDA"])
+                    self.assertEqual(classify(d, {}), "LLM")
+                    self.assertEqual(d.vllm_role, "")  # no server association, even with inherited arguments
+                    self.assertFalse(d.has_model_evidence)
 
     def test_models_are_full_identifiers_only(self):
         for bad in (None, [], {}, {"data": None}, {"data": {}}, {"data": [None]},
@@ -571,6 +587,30 @@ class VllmTests(unittest.TestCase):
                     self.assertEqual(snap.procs[0].llm.server_source, "parent")
                     self.assertEqual(snap.procs[0].llm.server.models[0]["name"], "org/model")
             self.assertEqual(seen, [("/v1/models", None), ("/metrics", None)] * 4)
+
+    def test_pipeline_workers_never_probe_own_or_parent_listeners(self):
+        # The server command may omit the pipeline size. Even a single exclusive port is insufficient.
+        mapped = MappedModel("weights.safetensors", 1024, None, False)
+        for name, cmd, models in (("VLLM::Worker_PP0", LAUNCH + ["--log-file", "server.log"], []),
+                                  ("python", ["VLLM::Worker_PP1_TP0"], [mapped])):
+            for listener_pid in (10, 30):
+                with self.subTest(name=name, cmd=cmd, listener_pid=listener_pid):
+                    details = {10: ProcDetail(10, name, cmdline=cmd, models=models, create_time=3),
+                               20: ProcDetail(20, "VLLM::EngineCore", create_time=2),
+                               30: ProcDetail(30, "python", cmdline=LAUNCH, create_time=1)}
+                    with patch("gputaskman.llm.probe_server") as probe, patch("gputaskman.llm.parse_load_log") as log:
+                        _, snap = self.sample(details, {listener_pid: [8000]}, {10: 20, 20: 30})
+                    probe.assert_not_called()
+                    log.assert_not_called()
+                    row = snap.procs[0]
+                    self.assertEqual(row.kind, "LLM")
+                    self.assertEqual(snap.attributed, 512 * MiB)
+                    if models:
+                        self.assertIsNone(row.llm.server)
+                        self.assertIsNone(row.llm.server_source)
+                        self.assertEqual(row.llm.other_files, [mapped])
+                    else:
+                        self.assertIsNone(row.llm)
 
     def test_unclear_ancestry_or_listeners_never_probe(self):
         for reason in ("two servers", "shared port", "two ports", "unrelated parent",
