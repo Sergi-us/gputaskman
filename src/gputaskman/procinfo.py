@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import psutil
 
 from .gguf import is_gguf, read_gguf
+from .grace import NumaResidency
 from .stores import hf_weight_name, store_name
 
 # (tag, library patterns: Windows DLLs, Linux shared objects with the version suffix removed, and macOS
@@ -138,6 +139,7 @@ class ProcDetail:
     access_denied: bool = False
     maps_time: float = 0.0  # when memory maps were last scanned
     scan_mem: float = 0.0  # process GPU memory (dedicated + shared) at that scan
+    numa: NumaResidency | None = None  # cached with this process identity, independent of VRAM changes
 
     @property
     def is_ai(self) -> bool:

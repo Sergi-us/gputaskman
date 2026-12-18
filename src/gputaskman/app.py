@@ -27,8 +27,8 @@ from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
 from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
-                     inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
-                     wddm_fallback_note, wsl_note)
+                     c2c_line, inferred_note, intel_memory_note, macos_memory_label, macos_note, numa_line, numa_note,
+                     vram_label, vram_total_label, wddm_fallback_note, wsl_note)
 
 # Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
 USED_LABEL_WIDTH = 22
@@ -698,6 +698,8 @@ class GpuTaskManager(App):
             legend.append("\n     " + wsl_note(s), style="grey62")
         if s.backend == "metal":
             legend.append("\n     " + macos_note(s), style="grey62")
+        if line := c2c_line(s):
+            legend.append("\n     " + line, style="grey62")
         if intel_memory_note(s):
             legend.append("\n     " + intel_memory_note(s), style="grey62")
         if s.counter_status:
@@ -983,6 +985,9 @@ class GpuTaskManager(App):
             hdr.append("   runtime ", style="grey62")
             hdr.append(" ".join(r.detail.runtimes), style="cyan")
         out.append(hdr)
+        if line := numa_line(s, r):
+            out.append(Text(line))
+            out.append(Text(numa_note(s), style="grey62"))
         if s.backend == "nvml" and r.gpu.engine_reason:
             out.append(Text(r.gpu.engine_reason, style="grey62"))
         if wddm_fallback_note(r.gpu):

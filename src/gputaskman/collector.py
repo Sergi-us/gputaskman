@@ -15,6 +15,7 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
+from .grace import C2CTopology, NumaResidency, read_residency
 from .llm import (SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
                   under_vram_pressure)
 from .vllm_endpoints import EndpointReading
@@ -65,6 +66,7 @@ class ProcRow:
     gpu_index: int | None = None
     ram: int | None = None  # system RAM (working set) from host.py; None = unknown, not zero
     cpu: float | None = None  # % of the whole machine from host.py; None until the second sample
+    numa: NumaResidency | None = None
 
     @property
     def key(self) -> str:
@@ -158,6 +160,7 @@ class Snapshot:
     process_memory_available: bool = True
     nv_lost: bool = False  # NVML faulted for this GPU after a disable/re-enable; restart restores it
     vllm_endpoints: list[EndpointReading] = field(default_factory=list)
+    c2c: C2CTopology | None = None
 
     @property
     def host_data(self) -> bool:
@@ -280,6 +283,7 @@ def _llm_wanted(row, shared_is_spill: bool) -> bool:
 
 
 class Collector:
+    c2c: C2CTopology | None = None
     DEEP_TOP_N = 25  # budgeted scans: the top N VRAM users plus anything busy
     _mac_driver = ""  # "macOS 26.3.1" on the metal backend, read once at startup
     SCAN_BUDGET = 0.15  # seconds of memory-map scanning per sample; leftovers wait for the next sample
@@ -348,6 +352,8 @@ class Collector:
                 self.ascend = AscendCounters(chips=[self.ascend_chip])
                 self.counters.ascend = self.ascend
         self.inspector = ProcInspector()
+        if self.backend == "nvml" and self.adapter and self.adapter.vendor_id == VENDOR_NVIDIA:
+            self.c2c = self.counters.c2c_topology(self.adapter.luid)
         self.prober = ServerProber()
         self.scan_budget = scan_budget  # None = scan every eligible local process now (one-shot output)
         self.gpu_index = gpu_index
@@ -465,7 +471,7 @@ class Collector:
                     or getattr(self, "_windows_driver", "")),
             cuda=self.nvml.cuda_version if nv and nv.source == "NVML" else "", vram_total=total,
             vram_used=used,
-            shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend,
+            shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend, c2c=self.c2c,
             shared_is_spill=not (integrated_gpu or (self.drm_card is not None and self.drm_card.integrated)),
         )
 
@@ -606,6 +612,15 @@ class Collector:
             if (row.pid in deep_pids and (deadline is None or time.perf_counter() < deadline)
                     and self.inspector.needs_scan(d, mem)):
                 self.inspector.scan(d, mem)
+            if self.c2c is not None:
+                # Pages can move between nodes with no change in the NVML counter.
+                if (d.numa is not None and d.numa.sampled_at is not None
+                        and 0 <= snap.taken - d.numa.sampled_at < ProcInspector.SCAN_MIN_GAP):
+                    row.numa = d.numa
+                elif row.pid in deep_pids and (deadline is None or time.perf_counter() < deadline):
+                    row.numa = d.numa = read_residency(row.pid, d.create_time, self.c2c, deadline)
+                else:
+                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
             row.kind = classify(d, g.engines)
             # Old Ollama: "ollama.exe runner ..."; newer Ollama: its own lib\ollama\llama-server.exe
             exe = d.exe.lower()

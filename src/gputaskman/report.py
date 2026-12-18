@@ -166,6 +166,47 @@ def vram_total_label(s: Snapshot) -> str:
     return gb(s.vram_total) if s.vram_total else "N/A"
 
 
+def numa_note(s: Snapshot) -> str:
+    note = "GPU-reachable CPU RAM includes ordinary process memory. /proc/PID/numa_maps cannot show GPU access."
+    if s.c2c and s.c2c.hbm_status == "online":
+        note += " Mapped HBM may overlap NVML VRAM."
+    return note
+
+
+def _numa_size(size: int | None) -> str:
+    if size is None:
+        return "n/a"
+    return "<1 MB" if 0 < size < 1 << 20 else gb(size)
+
+
+def _node_sizes(nodes: dict[int, int] | None) -> str:
+    return ", ".join(f"N{i} {_numa_size(n)}" for i, n in sorted((nodes or {}).items())) or "n/a"
+
+
+def c2c_line(s: Snapshot) -> str:
+    c = s.c2c
+    if c is None:
+        return ""
+    hbm = (f"HBM on NUMA node N{c.hbm_node}" if c.hbm_node is not None else
+           "HBM not visible as a NUMA node" if c.hbm_status == "not_exposed" else "HBM NUMA node unknown")
+    reason = f" ({c.reason})" if c.reason else ""
+    return f"C2C   CPU capacity {_node_sizes(c.cpu_total_bytes)}   {hbm}{reason}"
+
+
+def numa_line(s: Snapshot, row: ProcRow) -> str:
+    n = row.numa
+    if s.c2c is None or row.host or n is None:
+        return ""
+    line = f"NUMA resident mappings   CPU RAM {_node_sizes(n.cpu_bytes)}"
+    if s.c2c.hbm_status == "online":
+        line += f"   mapped HBM {_numa_size(n.hbm_bytes)}"
+    if n.reason:
+        line += f" ({n.reason})"
+    if n.sampled_at is not None and s.taken > n.sampled_at:
+        line += f" (cached {s.taken - n.sampled_at:.1f}s ago)"
+    return line
+
+
 def _server_dict(server) -> dict:
     """ServerInfo as JSON, without internal fields marked json=False (such as rate baselines)."""
     out = dataclasses.asdict(server)
@@ -223,6 +264,8 @@ def to_dict(s: Snapshot) -> dict:
             "model_files": [dataclasses.asdict(m) for m in p.detail.models],
             "installed_models": [dataclasses.asdict(m) for m in p.detail.candidates],
         }
+        if s.c2c and not p.host and p.numa is not None:
+            item["numa"] = dataclasses.asdict(p.numa)
         if p.detail.mlx_arg:
             item["mlx_model"] = p.detail.mlx_arg
         if p.detail.torch_arg:
@@ -264,6 +307,8 @@ def to_dict(s: Snapshot) -> dict:
         "counter_status": s.counter_status or None, "counter_adapter_matched": s.counter_adapter_matched,
         "wsl_split": s.wsl_split or None, "device": nv, "processes": procs,
     }
+    if s.c2c is not None:
+        data["c2c"] = dataclasses.asdict(s.c2c)
     if s.vllm_endpoints:
         data["vllm_endpoints"] = [
             {"host_pid": reading.host_pid, "endpoint": reading.endpoint, "association": "user-supplied",
@@ -308,6 +353,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(memory)
     if s.backend == "wsl":
         out.append(wsl_note(s))
+    if line := c2c_line(s):
+        out.extend((line, numa_note(s)))
     if intel_memory_note(s):
         out.append(intel_memory_note(s))
     if s.counter_status:
@@ -352,6 +399,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         pct = f"{p.gpu.gpu_pct:.0f}" if has_engine_counters(s, p) else "n/a"
         out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {vram_label(p.gpu):>9} {shared:>8} "
                    f"{paged:>8} {pct:>5}  {p.inside}")
+        if line := numa_line(s, p):
+            out.append(" " * (w + 2) + line)
     if any(p.gpu.inferred_by == "consistent" for p in shown):
         out.append(INFERRED_NOTE)
     if any(p.gpu.mapped_estimate is not None and p.gpu.shown_vram is None for p in shown):
