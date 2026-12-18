@@ -345,6 +345,10 @@ class GgufMalformedMetadataTests(GgufFileTestCase):
             {"llama.embedding_length": True},
             {"llama.attention.head_count": "bad"},
             {"llama.attention.head_count": [True, "x"]},
+            {"llama.attention.head_count": [32, True, 32, 32]},
+            {"llama.attention.head_count": [32, 32]},
+            {"llama.attention.head_count_kv": [8, 8]},
+            {"llama.attention.head_count_kv": [8] * 5},
             {"llama.attention.head_count_kv": "bad"},
             {"llama.attention.head_count_kv": True},
             {"llama.attention.head_count_kv": [8, -1, 8, 8]},
@@ -356,6 +360,11 @@ class GgufMalformedMetadataTests(GgufFileTestCase):
             with self.subTest(override=override):
                 info = GgufInfo(path=self.path, file_size=0, version=3, metadata={**base, **override})
                 self.assertIsNone(info.kv_bytes_per_token())
+
+        base.update({"llama.attention.head_count": [32, 0, 32, 32],
+                     "llama.attention.head_count_kv": [8, 0, 8, 8]})
+        info = GgufInfo(path=self.path, file_size=0, version=3, metadata=base)
+        self.assertEqual(info.kv_bytes_per_token(), 3 * 8 * 128 * 2 * 2)
 
     def test_invalid_general_alignment_sets_error(self):
         # 0 (ZeroDivisionError), -32 (corrupt data_start), and bool True (type 7) must all fail cleanly.

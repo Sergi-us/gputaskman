@@ -189,9 +189,11 @@ class GgufInfo:
         n_embd = _pos_int(self.meta("embedding_length"))
         if not L or n_kv is None:
             return None
+        for counts in (n_head, n_kv):
+            if isinstance(counts, list) and (len(counts) != L or any(type(h) is not int or h < 0 for h in counts)):
+                return None
         if isinstance(n_head, list):
-            heads = [h for h in n_head if _pos_int(h)]
-            n_head = max(heads) if heads else None
+            n_head = max(n_head)
         else:
             n_head = _pos_int(n_head)
         head_dim = (n_embd // n_head) if (n_embd and n_head) else None
@@ -205,10 +207,8 @@ class GgufInfo:
             per_layer = [n_kv] * L
         else:
             return None
-        if any(isinstance(h, bool) or not isinstance(h, int) or h < 0 for h in per_layer[:L]):
-            return None
         recurrent = self.recurrent_layers or [False] * L
-        elems = sum(h * (k_len + v_len) for h, r in zip(per_layer[:L], recurrent) if not r)
+        elems = sum(h * (k_len + v_len) for h, r in zip(per_layer, recurrent) if not r)
         return int(elems * type_bytes)
 
 
