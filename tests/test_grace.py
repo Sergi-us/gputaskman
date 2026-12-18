@@ -159,7 +159,7 @@ class ResidencyTests(unittest.TestCase):
             denied = grace.read_residency(42, 12, ONLINE)
             self.assertIsNone(denied.cpu_bytes)
             self.assertIn("Permission denied", denied.reason)
-            read.assert_called_once_with("/proc/42/numa_maps", "rb")
+            read.assert_called_once_with("/proc/42/numa_maps", "rb", -1)
         r = self.read(b"1000 default N0=1 kernelpagesize_kB=64\n", start=13)
         self.assertIsNone(r.cpu_bytes)
         self.assertIn("changed", r.reason)
@@ -238,7 +238,7 @@ class PlacementCollectorTests(unittest.TestCase):
         with patch.object(collector.time, "time", return_value=100.0):
             first = self.c.sample().procs[0].numa
             second = peer.sample().procs[0].numa
-            self.open.assert_called_once_with("/proc/42/numa_maps", "rb")
+            self.open.assert_called_once_with("/proc/42/numa_maps", "rb", 1024)
             self.assertEqual((first.hbm_bytes, second.hbm_bytes), (3 * MiB, 2 * MiB))
             self.assertEqual(first.cpu_bytes, second.cpu_bytes)
             # Neither another application nor an unbudgeted request can inherit this reading.
@@ -305,7 +305,7 @@ class PlacementCollectorTests(unittest.TestCase):
         ok_20 = grace.NumaResidency({0: MiB}, 0, 101.0)
         clock_ticks = [0.0]
 
-        def advance_when_10_times_out(name, mode):
+        def advance_when_10_times_out(name, mode, buffering):
             if name == "/proc/10/numa_maps":
                 clock_ticks[0] += 0.20  # consumes the 0.15s scan budget
             return self.pages(1)

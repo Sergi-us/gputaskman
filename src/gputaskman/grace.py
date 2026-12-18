@@ -143,7 +143,8 @@ def read_residency(pid: int, create_time: float, topology: C2CTopology,
     scan.deferred = False
     reason = ""
     try:
-        with open(f"/proc/{pid}/numa_maps", "rb") as stream:
+        # Limit read-ahead between deadline checks; a single VMA can still block in the kernel.
+        with open(f"/proc/{pid}/numa_maps", "rb", 1024 if deadline is not None else -1) as stream:
             counts = _node_bytes(stream, deadline)
         # Keep a complete walk even if the final read or start-time check ran past the deadline.
         if psutil.Process(pid).create_time() != create_time:

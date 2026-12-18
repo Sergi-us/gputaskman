@@ -258,7 +258,8 @@ clear that placement.
 The TUI and recorder scan the top 25 local rows and rows at or above 2% GPU usage.
 A walk cut short by an earlier one gets priority next time. Other expired readings rotate
 by last attempt. The TUI divides the 150 ms scan budget
-among the GPUs shown. A large process can exceed the remaining time on every attempt
+among the GPUs shown. Budgeted scans use a 1 KiB read buffer to limit read-ahead between
+deadline checks, but a single kernel read can still block. A large process can exceed the remaining time on every attempt
 and never show a reading. Use `--once` or `--json` for all local rows without a deadline.
 `reason` explains failed or deferred readings. `gputaskman diff` and `gputaskman replay` show
 recorded C2C and per-process NUMA placement separately from measured VRAM. Unresolved host PIDs
