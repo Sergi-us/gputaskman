@@ -25,7 +25,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
-from .procinfo import SECRET_FLAGS, MappedModel, ProcDetail, file_key, make_model, target_path
+from .procinfo import SECRET_FLAGS, VLLM_PIPELINE_NOTE, MappedModel, ProcDetail, file_key, make_model, target_path
 
 MiB = 1 << 20
 KV_TYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 34 / 32, "q4_0": 18 / 32, "q4_1": 20 / 32,
@@ -899,6 +899,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local API reports loaded model IDs from this process's own listener, "
                        "not per-model GPU placement, weights or KV-cache bytes. "
                        "The loaded list can include CPU and NPU models.")
+    elif d.vllm_pipeline_worker and not server:
+        v.notes.append(VLLM_PIPELINE_NOTE)
     elif d.vllm_role and not server:
         v.notes.append("vLLM process signature only; no unambiguous local API association was established.")
     elif d.foundry_local and not server:

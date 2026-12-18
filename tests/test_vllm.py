@@ -30,6 +30,7 @@ LAUNCH = ["vllm", "serve", "org/model"]
 # Title/layout fixtures follow vllm-project/vllm at 499a3d1e1e338e3e866c0719cfe1f429e2b0b762:
 # utils/system_utils.py:set_process_title, v1/executor/multiproc_executor.py:setup_proc_title_and_log_prefix,
 # entrypoints/cli/serve.py:cmd, and entrypoints/launchers/api_server/entry.py:run_server.
+# PP and PP/TP suffixes follow multiproc_executor.py at bbeefbde4d0914d96e92674cce4458e0bcce4b22.
 
 # Constructed (not captured from a live server) from vllm/v1/metrics/loggers.py PrometheusStatLogger:
 # gauges and counters labelled model_name/engine; prometheus_client adds _total and _created to counters.
@@ -606,7 +607,9 @@ class VllmTests(unittest.TestCase):
                     row = snap.procs[0]
                     self.assertEqual(row.kind, "LLM")
                     self.assertEqual(snap.attributed, 512 * MiB)
+                    self.assertIn("vLLM pipeline worker", to_text(snap))
                     if models:
+                        self.assertIn("API discovery skipped", " ".join(row.llm.notes))
                         self.assertIsNone(row.llm.server)
                         self.assertIsNone(row.llm.server_source)
                         self.assertEqual(row.llm.other_files, [mapped])
@@ -730,6 +733,20 @@ class VllmTests(unittest.TestCase):
 
 
 class VllmUiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pipeline_title_explains_why_discovery_was_skipped(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_PP0", create_time=2)}
+        _, snap = VllmTests().sample(details, {}, {})
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("vLLM pipeline worker", text)
+                self.assertIn("API discovery skipped", text)
+
     async def test_parent_report_in_table_inspector_and_json(self):
         with listener() as (port, _):
             details = {10: ProcDetail(10, "VLLM::EngineCore", create_time=2),

@@ -24,6 +24,7 @@ from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
 from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
+from .procinfo import VLLM_PIPELINE_NOTE
 from .recovery import LiveCollectors
 from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
@@ -124,6 +125,8 @@ EXPLAIN_NON_WINDOWS = {
 
 def explain(r: ProcRow) -> str:
     """The kind's one-paragraph explanation, in the wording that fits the OS the process runs on."""
+    if r.detail.vllm_pipeline_worker:
+        return VLLM_PIPELINE_NOTE
     on_windows = BACKEND == "wddm" or r.origin == "windows"
     if not on_windows and r.kind in EXPLAIN_NON_WINDOWS:
         return EXPLAIN_NON_WINDOWS[r.kind]
