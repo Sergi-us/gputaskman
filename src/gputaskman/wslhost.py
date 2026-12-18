@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from .pdh import (
     ENGINE_UNAVAILABLE_REASON, _ADAPTER_RE, _ENGINE_RE, _PROC_RE, AdapterGpu, ProcGpu,
-    _norm_engine, luid_key, valid_engine_counter, valid_memory_counter,
+    _MemorySums, _norm_engine, luid_key, valid_engine_counter,
 )
 
 _POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -76,8 +76,13 @@ public static class GtmPdh {
                     uint status = (uint)Marshal.ReadInt32(item, IntPtr.Size);
                     double value = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(item, IntPtr.Size + 8));
                     // A valid zero is a reading, including zero-size vmwp.exe contexts used for matching.
-                    if (status != 0 && status != 1) continue;
-                    string name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item)).Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    if (status != 0 && status != 1) {
+                        if (keys[i] == "utilization percentage") continue;
+                        value = -1;  // invalidate this memory field across all instances
+                    }
+                    IntPtr ptr = Marshal.ReadIntPtr(item);
+                    if (ptr == IntPtr.Zero) continue;
+                    string name = Marshal.PtrToStringUni(ptr).Replace("\\", "\\\\").Replace("\"", "\\\"");
                     if (!first) sb.Append(',');
                     first = false;
                     sb.Append("[\"").Append(keys[i]).Append("\",\"").Append(name).Append("\",").Append(value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(']');
@@ -149,6 +154,7 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
     adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
     contexts: dict[int, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     invalid_processes: set[tuple[int, int]] = set()
+    memory = _MemorySums()
 
     def proc(luid: int, pid: int) -> ProcGpu:
         per_adapter = procs[luid]
@@ -158,9 +164,15 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
 
     for row in data.get("s") or []:
         try:
-            counter, instance, value = str(row[0]).lower(), str(row[1]).lower(), float(row[2])
-        except (TypeError, ValueError, IndexError):
+            counter, instance = str(row[0]).lower(), str(row[1]).lower()
+        except (TypeError, IndexError, KeyError):
             continue
+        try:
+            value = float(row[2])
+        except (TypeError, ValueError, OverflowError, IndexError, KeyError):
+            if counter == "utilization percentage":
+                continue
+            value = -1.0  # A named memory instance with no usable value makes the sum incomplete.
         if counter == "utilization percentage":
             m = _ENGINE_RE.match(instance)
             if m:
@@ -174,29 +186,28 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
                 elif (luid, pid) not in invalid_processes:
                     g.engines[_norm_engine(m[6])] += value
                     g.available.add("engine")
-        elif counter in _PROC_FIELDS and valid_memory_counter(value):
+        elif counter in _PROC_FIELDS:
             m = _PROC_RE.match(instance)
             if m:
                 luid, pid = luid_key(m[2], m[3]), int(m[1])
                 g = proc(luid, pid)
                 attr = _PROC_FIELDS[counter]
-                setattr(g, attr, getattr(g, attr) + value)  # vmwp.exe has one instance per guest context
-                g.available.add(attr)
+                memory.add(g, attr, value)
                 if attr == "dedicated":
                     contexts[luid][pid].append(value)
-        elif counter in _ADAPTER_FIELDS and valid_memory_counter(value):
+        elif counter in _ADAPTER_FIELDS:
             m = _ADAPTER_RE.match(instance)
             if m:
-                a = adapters[luid_key(m[1], m[2])]
-                attr = _ADAPTER_FIELDS[counter]
-                setattr(a, attr, (getattr(a, attr) or 0.0) + value)
+                memory.add(adapters[luid_key(m[1], m[2])], _ADAPTER_FIELDS[counter], value)
+    memory.finish()
     for pid, name in (data.get("n") or {}).items():
         try:
             sample.names[int(pid)] = str(name)
         except ValueError:
             continue
     sample.procs, sample.adapters = dict(procs), dict(adapters)
-    sample.contexts = {luid: dict(per) for luid, per in contexts.items()}
+    sample.contexts = {luid: {pid: values for pid, values in per.items() if "dedicated" in procs[luid][pid].available}
+                       for luid, per in contexts.items()}
     return sample
 
 
@@ -423,6 +434,10 @@ class ContextTracker:
         if luid != self.luid:
             self.luid, self.cached_foreign = luid, []
             self._reset()
+        if not contexts and holders:
+            # An incomplete VM reading is a gap. Otherwise all returning contexts look foreign.
+            self._reset()
+            return {}, "Windows VM Local Usage is unavailable"
         start = dict(holders)
         replaced = set()
         for pid, started in start.items():

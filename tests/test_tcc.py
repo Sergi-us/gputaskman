@@ -888,7 +888,7 @@ class WindowsEnumerationTests(unittest.TestCase):
 
 
 class RecoveryTests(TccTestCase):
-    def test_new_pdh_luid_keeps_slot_across_equal_bdfs_in_different_domains(self):
+    def mcdm_live(self):
         self.api.devices = [device(1, model=2, bus_id="00000009:06:00.0")]
         display = listed_adapter(2, bus=6)
 
@@ -903,9 +903,55 @@ class RecoveryTests(TccTestCase):
 
         live = LiveCollectors(None, collector_factory=factory, discover=discover)
         self.addCleanup(live.close)
+        return live
+
+    def test_new_pdh_luid_keeps_slot_across_equal_bdfs_in_different_domains(self):
+        live = self.mcdm_live()
         self.luids[(9, (6, 0, 0))] = 17
         self.assertEqual([s.adapter.luid for s in live.sample(now=live.next_discovery)], [2, 17])
         self.assertFalse(nvml_mod._unsafe)  # replacing a synthetic key does not signal driver loss
+
+    def test_initial_kmt_failure_allows_nvml_and_later_pdh(self):
+        with patch.object(tcc_mod, "compute_luids", return_value=None):
+            live = self.mcdm_live()
+        first = live.slots[1].adapter
+        self.assertFalse(first.has_pdh_luid)
+        self.assertIn("using NVML", first.identity_status)
+        self.luids[first.pci_location] = 17
+        self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 17)
+        self.assertFalse(nvml_mod._unsafe)
+
+    def test_failed_kmt_lookup_keeps_collector_until_verified_luid_change(self):
+        key = (9, (6, 0, 0))
+        self.luids[key] = 17
+        live = self.mcdm_live()
+        original = live.slots[1].collector
+        with patch.object(tcc_mod, "compute_luids", return_value=None):
+            snap = live.sample(now=live.next_discovery)[1]
+        self.assertEqual(snap.adapter.luid, 17)
+        self.assertIn("retaining last known LUID", snap.counter_status)
+        self.assertIs(live.slots[1].collector, original)
+        self.assertFalse(nvml_mod._unsafe)
+        original.close.assert_not_called()
+        self.luids[key] = 23
+        self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 23)
+        original.close.assert_called_once()
+        self.assertTrue(nvml_mod._unsafe)
+
+    def test_successful_kmt_enumeration_without_previous_luid_marks_nvml_unsafe(self):
+        self.luids[(9, (6, 0, 0))] = 17
+        live = self.mcdm_live()
+        self.luids.clear()
+        self.assertFalse(live.sample(now=live.next_discovery)[1].adapter.has_pdh_luid)
+        self.assertTrue(nvml_mod._unsafe)
+
+    def test_failed_kmt_lookup_does_not_hide_dxgi_removal(self):
+        self.luids[(9, (6, 0, 0))] = 17
+        live = self.mcdm_live()
+        live.discover = lambda **kwargs: tcc_adapters([])
+        with patch.object(tcc_mod, "compute_luids", return_value=None):
+            self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 17)
+        self.assertTrue(nvml_mod._unsafe)
 
     def test_a_tcc_slot_keeps_its_collector_while_a_listed_gpu_is_re_enabled(self):
         wddm, tcc = listed_adapter(1), tcc_adapter()

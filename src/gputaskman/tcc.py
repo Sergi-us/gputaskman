@@ -1,4 +1,4 @@
-"""NVIDIA TCC/MCDM compute GPUs omitted by DXGI, discovered and sampled through NVML."""
+"""Discover TCC/MCDM GPUs through NVML and prefer PDH for MCDM GPUs with a real Windows LUID."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ class TccAdapter(Adapter):
                  pci_address: tuple[int, int, int] | None = None, pci_domain: int = 0, driver_model: str = "TCC") -> None:
         super().__init__(luid, name, vendor_id, dedicated_vram, shared_system, software, pci_address)
         self.pci_key = luid
+        self.kmt_unavailable = False
         self._pci_domain = pci_domain
         self.driver_model = driver_model
 
@@ -168,6 +169,11 @@ def tcc_adapters(listed: list[Adapter]) -> list[Adapter]:
         seen.add(pci)
         if a.driver_model == "MCDM":
             a = copy(a)  # never mutate the cached NVML discovery or an active collector
+            if luids is None:
+                a.kmt_unavailable = True
+                a.identity_status = "Windows compute-only adapter discovery unavailable; using NVML."
+                out.append(a)
+                continue
             luid = luids.get(pci)
             if luid is not None and any(b.luid == luid for b in listed):
                 continue  # already listed by DXGI, even if its PCI query failed

@@ -479,9 +479,19 @@ class DeviceSelectionTests(unittest.TestCase):
 
         other = Adapter(2, "RTX", 0x10DE, 16 * GiB, 0, False, (6, 0, 0))
         self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu, other]))
-        # TCC remains eligible in the existing DXGI pairing path, so stay conservative.
+        # Full PCI locations also disambiguate TCC devices in another domain.
         compute.driver_model = nv_compute.driver_model = "TCC"
-        self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu]))
+        self.assertIs(select_nv_device(gpu, devices, 0, [compute, gpu]), nv_gpu)
+
+    @patch("gputaskman.collector.sys.platform", "win32")
+    def test_dxgi_listed_mcdm_requires_a_unique_full_pci_match(self):
+        gpu = Adapter(11, "GB300", 0x10DE, 256 * GiB, 0, False, (0x401, 0, 0))
+        mcdm = NvDevice(index=1, pci_bus="00000004:01:00.0", driver_model="MCDM")
+        peer = NvDevice(index=0, pci_bus="00000000:01:00.0", driver_model="WDDM")
+        self.assertIs(select_nv_device(gpu, [peer, mcdm], 0, [gpu]), mcdm)
+        self.assertIsNone(select_nv_device(gpu, [peer], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm, mcdm], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm], 0, [gpu, gpu]))
 
 
 class MemoryTests(unittest.TestCase):
@@ -845,6 +855,28 @@ class MemoryTests(unittest.TestCase):
             processes, adapters = counters.sample()
         self.assertEqual(processes[1][42].available, {"shared"})
         self.assertEqual(adapters[1], AdapterGpu(dedicated=0))
+
+    def test_invalid_windows_memory_instance_invalidates_only_its_sum(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, GiB), (pid, float("nan")), ("pid_43_" + luid, 0)],
+                "shared": [(pid, 0)], "committed": [(pid, -1), (pid, GiB)],
+                "a_dedicated": [(luid, GiB), (luid[:-1] + "1", -1)], "a_shared": [(luid, 0)]}
+        for fallback in (set(), {"dedicated", "shared"}):
+            counters.fallback_counters = fallback
+            with self.subTest(fallback=fallback), patch.object(counters, "_read", side_effect=lambda k: data.get(k, [])), \
+                    patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+                processes, adapters = counters.sample()
+                gpu = processes[1][42]
+                self.assertEqual(gpu.available, set() if fallback else {"shared"})
+                self.assertIsNone(gpu.shown_vram)
+                self.assertIsNone(gpu.wddm_dedicated_usage)
+                self.assertEqual(gpu.wddm_shared_usage if fallback else gpu.shared, 0)
+                peer = processes[1][43]
+                self.assertEqual(peer.wddm_dedicated_usage if fallback else peer.shown_vram, 0)
+                self.assertEqual(adapters[1], AdapterGpu(shared=0))
 
     def test_invalid_engine_counter_makes_process_unknown_but_keeps_ordinary_overshoot(self):
         counters = GpuCounters.__new__(GpuCounters)

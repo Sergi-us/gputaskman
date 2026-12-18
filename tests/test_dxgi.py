@@ -142,7 +142,7 @@ class IdentityApiTests(unittest.TestCase):
 
 
 class ComputeAdapterTests(unittest.TestCase):
-    def probe(self, entries, fail=None):
+    def probe(self, entries, fail=None, fail_kind=None):
         closed = []
 
         def enum(ptr):
@@ -160,6 +160,8 @@ class ComputeAdapterTests(unittest.TestCase):
             _, compute, bus = entries[q.handle - 1]
             if q.handle == fail:
                 raise OSError()
+            if q.kind == fail_kind:
+                return 1
             if q.kind == 15:
                 ctypes.c_uint.from_address(q.data).value = int(compute) << 11
             else:
@@ -181,8 +183,13 @@ class ComputeAdapterTests(unittest.TestCase):
 
     def test_missing_api_or_failed_query_releases_all_handles(self):
         with patch.object(ctypes, "WinDLL", return_value=object(), create=True):
-            self.assertEqual(dxgi.compute_luids(), {})
-        self.assertEqual(self.probe([(1, True, 0x906), (2, False, 6)], fail=1), {})
+            self.assertIsNone(dxgi.compute_luids())
+        entries = [(1, True, 0x906), (2, False, 6)]
+        self.assertIsNone(self.probe(entries, fail=1))
+        self.assertIsNone(self.probe(entries, fail_kind=15))
+        self.assertIsNone(self.probe(entries, fail_kind=6))
+        self.assertEqual(self.probe([]), {})
+        self.assertEqual(self.probe([(2, False, 6)]), {})  # successful, no compute GPUs
 
 
 class AdapterIdentityTests(unittest.TestCase):

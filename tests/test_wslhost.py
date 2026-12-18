@@ -602,6 +602,38 @@ class HostRowTests(unittest.TestCase):
                      if row.lstrip().startswith("W:")}
         self.assertEqual(text_rows["W:42"][-4:], ["n/a", "N/A", "N/A", "15"])
 
+    def test_incomplete_vm_memory_cannot_supply_context_guesses_or_partial_totals(self):
+        vm = f"pid_42_{LUID}"
+        sample = parse_line(line([
+            ["dedicated usage", LUID, 3 * GiB],
+            ["shared usage", LUID, -1], ["shared usage", LUID[:-1] + "1", GiB],
+            ["local usage", vm, 0], ["local usage", vm, float("nan")], ["local usage", vm, 3 * GiB],
+            ["non local usage", vm, 0],
+            ["local usage", f"pid_43_{LUID}", 0],
+            ["total committed", vm, GiB], ["total committed", vm, None],
+        ], {"42": "vmwp"}))
+        self.assertEqual(sample.adapters[RTX], AdapterGpu(dedicated=3 * GiB))
+        self.assertEqual(sample.contexts[RTX], {43: [0]})
+        snap = self.snap()
+        c = self.collector(FakeStream(sample))
+        c._add_host_rows(snap)
+        data = to_dict(snap)
+        self.assertIsNone(data["attributed"])
+        vm_row, linux = data["processes"]
+        self.assertIsNone(vm_row["vram_bytes"])
+        self.assertEqual(vm_row["shared_bytes"], 0)
+        self.assertIsNone(vm_row["committed_bytes"])
+        self.assertIsNone(linux["vram_inferred_bytes"])
+        # The next complete list must not be mistaken for new, foreign contexts.
+        c.host.sample = parse_line(line([
+            ["dedicated usage", LUID, 3 * GiB],
+            ["local usage", vm, 0], ["local usage", vm, 3 * GiB],
+        ], {"42": "vmwp"}))
+        recovered = self.snap()
+        c._add_host_rows(recovered)
+        self.assertEqual(recovered.procs[1].gpu.inferred, 3 * GiB)
+        self.assertEqual(c.tracker.cached_foreign, [])
+
     def test_sample_reports_invalid_windows_host_engines_in_wsl(self):
         sample = parse_line(line([
             ["dedicated usage", LUID, GiB],

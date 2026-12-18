@@ -243,33 +243,38 @@ def _query_address(gdi, handle: int) -> tuple[int, int, int] | None:
     return address.bus, address.device, address.function
 
 
-def compute_luids() -> dict[tuple[int, tuple[int, int, int]], int]:
-    """Unique compute-only PCI locations and LUIDs. IncludeComputeOnly also returns display GPUs."""
+def compute_luids() -> dict[tuple[int, tuple[int, int, int]], int] | None:
+    """Unique compute-only PCI locations and LUIDs, or None if a probe failed."""
     if ctypes.sizeof(ctypes.c_void_p) != 8:
-        return {}  # the 32-bit KMT ABI pads pointers differently
+        return None  # the 32-bit KMT ABI pads pointers differently
     try:
         gdi = ctypes.WinDLL("gdi32")
         enum, close = gdi.D3DKMTEnumAdapters3, gdi.D3DKMTCloseAdapter
         request = _EnumAdapters3(1)  # D3DKMT_ENUMADAPTERS_FILTER.IncludeComputeOnly
-        if enum(ctypes.byref(request)) or not 0 < request.count <= 256:
+        if enum(ctypes.byref(request)) or request.count > 256:
+            return None
+        if not request.count:
             return {}
         entries = (_AdapterInfo * request.count)()
         request.adapters = entries
         if enum(ctypes.byref(request)):
-            return {}
+            return None
         found = []
         try:
             if request.count > len(entries):
-                return {}
+                return None
             for entry in entries[:request.count]:
                 flags = wintypes.UINT()
                 query = _QueryAdapter(entry.handle, 15, ctypes.addressof(flags), ctypes.sizeof(flags))
-                if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)) or not flags.value & (1 << 11):
+                if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)):
+                    return None
+                if not flags.value & (1 << 11):
                     continue  # KMTQAITYPE_ADAPTERTYPE.ComputeOnly
                 address = _query_address(gdi, entry.handle)
                 luid = ((entry.luid.HighPart & 0xffffffff) << 32) | entry.luid.LowPart
-                if address is not None and luid:
-                    found.append((split_pci(address), luid))
+                if address is None or not luid:
+                    return None
+                found.append((split_pci(address), luid))
         finally:
             for entry in entries[:request.count]:
                 if entry.handle:
@@ -277,7 +282,7 @@ def compute_luids() -> dict[tuple[int, tuple[int, int, int]], int]:
         return {pci: luid for pci, luid in found
                 if sum(p == pci or key == luid for p, key in found) == 1}
     except (OSError, AttributeError):
-        return {}
+        return None
 
 
 def adapter_pci_address(luid: int) -> tuple[int, int, int] | None:

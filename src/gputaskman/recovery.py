@@ -79,6 +79,15 @@ class LiveCollectors:
                 self._schedule_retry(slot, now)
 
     def _reconcile(self, adapters: list[Adapter], now: float) -> None:
+        # Failed KMT enumeration is not evidence of removal. Preserve the known MCDM LUID for
+        # that PCI key only, so genuine DXGI removals still disable unsafe driver calls.
+        for i, adapter in enumerate(adapters):
+            if isinstance(adapter, TccAdapter) and adapter.kmt_unavailable:
+                prior = next((a for a in self.adapters if isinstance(a, TccAdapter)
+                              and a.has_pdh_luid and a.pci_key == adapter.pci_key), None)
+                if prior and all(a.luid != prior.luid for a in adapters):
+                    adapters[i] = prior
+                    self.discovery_error = "Windows compute-only discovery unavailable; retaining last known LUID."
         remaining = list(adapters)
         for slot in self.slots:
             old = slot.adapter
