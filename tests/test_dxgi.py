@@ -130,11 +130,74 @@ class IdentityApiTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows ABI")
     def test_windows_structure_sizes(self):
+        self.assertEqual(ctypes.sizeof(dxgi._AdapterInfo), 20)
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(dxgi._EnumAdapters3), 24)
+            self.assertEqual(dxgi._EnumAdapters3.adapters.offset, 16)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfoHeader), 20)
         self.assertEqual(ctypes.sizeof(dxgi._AdapterName), 276)
         size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInterface), size)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfo), size)
+
+
+class ComputeAdapterTests(unittest.TestCase):
+    def probe(self, entries, fail=None, fail_kind=None):
+        closed = []
+
+        def enum(ptr):
+            request = ptr._obj
+            self.assertEqual(request.filter, 1)
+            if not request.adapters:
+                request.count = len(entries)
+                return 0
+            for i, (luid, _, _) in enumerate(entries):
+                request.adapters[i] = dxgi._AdapterInfo(i + 1, dxgi._LUID(luid, -1))
+            return 0
+
+        def query(ptr):
+            q = ptr._obj
+            _, compute, bus = entries[q.handle - 1]
+            if q.handle == fail and fail_kind is None:
+                raise OSError()
+            if q.handle == fail and q.kind == fail_kind:
+                return 1
+            if q.kind == 15:
+                ctypes.c_uint.from_address(q.data).value = int(compute) << 11
+            else:
+                self.assertEqual(q.kind, 6)
+                dxgi._AdapterAddress.from_address(q.data).bus = bus
+            return 0
+
+        gdi = Mock(D3DKMTEnumAdapters3=enum, D3DKMTQueryAdapterInfo=query,
+                   D3DKMTCloseAdapter=lambda ptr: closed.append(ptr._obj.value))
+        with patch.object(ctypes, "WinDLL", return_value=gdi, create=True):
+            result = dxgi.compute_luids()
+        self.assertEqual(closed, list(range(1, len(entries) + 1)))
+        return result
+
+    def test_compute_only_and_unique_in_both_directions(self):
+        result, incomplete = self.probe([(1, False, 0x401), (2, True, 0x906), (3, True, 6),
+                                         (4, True, 6), (5, True, 7), (5, True, 8)])
+        self.assertFalse(incomplete)
+        self.assertEqual(result, {(9, (6, 0, 0)): 0xffffffff00000002,
+                                  (0, (6, 0, 0)): None, (0, (7, 0, 0)): None, (0, (8, 0, 0)): None})
+
+    def test_partial_query_keeps_other_matches_and_releases_all_handles(self):
+        entries = [(1, True, 0x401), (2, True, 0x906)]
+        for kind in (None, 15, 6):
+            with self.subTest(kind=kind):
+                result = self.probe(entries, fail=1, fail_kind=kind)
+                self.assertEqual(result, ({(9, (6, 0, 0)): 0xffffffff00000002}, True))
+        # A failed address query does not make a duplicate LUID unique.
+        entries[0] = (2, True, 0x401)
+        self.assertEqual(self.probe(entries, fail=1, fail_kind=6), ({(9, (6, 0, 0)): None}, True))
+
+    def test_missing_api_is_distinct_from_a_successful_empty_scan(self):
+        with patch.object(ctypes, "WinDLL", return_value=object(), create=True):
+            self.assertEqual(dxgi.compute_luids(), ({}, True))
+        self.assertEqual(self.probe([]), ({}, False))
+        self.assertEqual(self.probe([(2, False, 6)]), ({}, False))
 
 
 class AdapterIdentityTests(unittest.TestCase):

@@ -26,7 +26,7 @@ from textual.widgets import Footer, Select, Static
 from gputaskman import amdsmi
 from gputaskman.amdsmi import AmdSmi, _read_vram_bytes
 from gputaskman.adl import Adl, _Metrics
-from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar
+from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar, vram_tail
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
@@ -480,9 +480,19 @@ class DeviceSelectionTests(unittest.TestCase):
 
         other = Adapter(2, "RTX", 0x10DE, 16 * GiB, 0, False, (6, 0, 0))
         self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu, other]))
-        # TCC remains eligible in the existing DXGI pairing path, so stay conservative.
+        # Full PCI locations also disambiguate TCC devices in another domain.
         compute.driver_model = nv_compute.driver_model = "TCC"
-        self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu]))
+        self.assertIs(select_nv_device(gpu, devices, 0, [compute, gpu]), nv_gpu)
+
+    @patch("gputaskman.collector.sys.platform", "win32")
+    def test_dxgi_listed_mcdm_requires_a_unique_full_pci_match(self):
+        gpu = Adapter(11, "GB300", 0x10DE, 256 * GiB, 0, False, (0x401, 0, 0))
+        mcdm = NvDevice(index=1, pci_bus="00000004:01:00.0", driver_model="MCDM")
+        peer = NvDevice(index=0, pci_bus="00000000:01:00.0", driver_model="WDDM")
+        self.assertIs(select_nv_device(gpu, [peer, mcdm], 0, [gpu]), mcdm)
+        self.assertIsNone(select_nv_device(gpu, [peer], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm, mcdm], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm], 0, [gpu, gpu]))
 
 
 class MemoryTests(unittest.TestCase):
@@ -833,6 +843,41 @@ class MemoryTests(unittest.TestCase):
         self.assertIsNone(row["wddm_dedicated_usage_bytes"])
         self.assertEqual(row["gpu_pct"], 10)
         self.assertIsNone(row["paged_out_bytes"])
+
+    def test_invalid_windows_memory_values_do_not_mask_other_counters(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, float("nan"))], "shared": [(pid, 0)], "committed": [(pid, -1)],
+                "a_dedicated": [(luid, 0)], "a_shared": [(luid, float("inf"))]}
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            processes, adapters = counters.sample()
+        self.assertEqual(processes[1][42].available, {"shared"})
+        self.assertEqual(adapters[1], AdapterGpu(dedicated=0))
+
+    def test_invalid_windows_memory_instance_invalidates_only_its_sum(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, GiB), (pid, float("nan")), ("pid_43_" + luid, 0)],
+                "shared": [(pid, 0)], "committed": [(pid, -1), (pid, GiB)],
+                "a_dedicated": [(luid, GiB), (luid[:-1] + "1", -1)], "a_shared": [(luid, 0)]}
+        for fallback in (set(), {"dedicated", "shared"}):
+            counters.fallback_counters = fallback
+            with self.subTest(fallback=fallback), patch.object(counters, "_read", side_effect=lambda k: data.get(k, [])), \
+                    patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+                processes, adapters = counters.sample()
+                gpu = processes[1][42]
+                self.assertEqual(gpu.available, set() if fallback else {"shared"})
+                self.assertIsNone(gpu.shown_vram)
+                self.assertIsNone(gpu.wddm_dedicated_usage)
+                self.assertEqual(gpu.wddm_shared_usage if fallback else gpu.shared, 0)
+                peer = processes[1][43]
+                self.assertEqual(peer.wddm_dedicated_usage if fallback else peer.shown_vram, 0)
+                self.assertEqual(adapters[1], AdapterGpu(shared=0))
 
     def test_invalid_engine_counter_makes_process_unknown_but_keeps_ordinary_overshoot(self):
         counters = GpuCounters.__new__(GpuCounters)
@@ -2301,6 +2346,27 @@ class SharedMemoryPressureTests(unittest.TestCase):
         s.nv = SimpleNamespace(source="NVML", mem_free=5 * GiB)
         self.assertEqual(s.vram_free, 5 * GiB)
 
+    def test_c2c_keeps_local_budget_peer_and_counter_requirements(self):
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[0] = TccAdapter(123, "Compute", 0x10de, 32 * GiB, 0, False,
+                                              (6, 0, 0), 9, "MCDM")
+        c.adapter.luid = 1
+        nv = NvDevice(index=1, pci_bus="00000009:06:00.0", driver_model="MCDM")
+        c.nvml = Mock(ok=True, driver="", cuda_version="")
+        c.nvml.sample.return_value = [nv]
+        c.nvml.c2c_enabled.return_value = True
+        with patch("gputaskman.collector.BACKEND", "wddm"), patch("sys.platform", "win32"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            s = c.sample()
+            self.assertEqual(view.call_args.args[1:3], (25 * GiB, 0))
+            self.assertEqual(view.call_args.kwargs["other_gpu_vram"], 26 * GiB)
+            self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)
+            self.assertEqual(vram_tail(s), (7 * GiB, 2 * GiB))
+            view.reset_mock()
+            c.counters.sample.return_value[0][1][7].available.discard("shared")
+            c.sample()
+            view.assert_not_called()
+
     def test_collector_passes_free_vram_of_the_shown_gpu(self):
         with patch("gputaskman.collector.BACKEND", "wddm"), \
                 patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
@@ -3194,10 +3260,11 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("not of GPU memory", text)
 
     async def test_shared_memory_is_red_only_when_vram_is_nearly_full(self):
-        for used, red in ((10 * GiB, False), (15 * GiB, True)):  # 6 GiB or 1 GiB free of 16 GiB
-            with self.subTest(used=used), patch.object(GpuTaskManager, "poll"):
+        for used, c2c, red in ((10 * GiB, None, False), (15 * GiB, False, True), (15 * GiB, True, False)):
+            with self.subTest(used=used, c2c=c2c), patch.object(GpuTaskManager, "poll"):
                 snap = snapshot()
                 snap.vram_used = used
+                snap.c2c_enabled, snap.shared_is_spill = c2c, not c2c
                 app = GpuTaskManager()
                 app.selected_key = "10"
                 async with app.run_test(size=(180, 50)) as pilot:
@@ -3206,6 +3273,10 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                     cell = app.query_one("#procs").get_cell("10", "Shared")
                     header = app.query_one("#inspector", Static).content.renderables[0]
                     self.assertEqual(cell.plain, "1.00 GB")
+                    if c2c:
+                        output = io.StringIO()
+                        Console(file=output, width=180).print(app.render_device(snap))
+                        self.assertIn("NVLink-C2C", output.getvalue())
                     self.assertEqual(cell.style == "bold red", red)
                     self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
 

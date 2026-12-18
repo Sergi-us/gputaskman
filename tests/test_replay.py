@@ -426,6 +426,17 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(process_rows(body)[0][0][3], "0 MB")
             describe(_view(), Playback(1, [1.0], timed=False), body)
 
+    def test_pci_domain_without_device_telemetry(self):
+        for adapter, expected in (
+            ({"pci_domain": 9, "pci_address": [6, 0, 0]}, "00000009:06:00.0"),
+            ({"pci_address": [0x906, 0, 0]}, "00000009:06:00.0"),  # older Windows recording
+            ({"pci_domain": 0, "pci_address": [6, 0, 0]}, "06:00.0"),
+            ({"pci_address": [6, 0, 0]}, "06:00.0"),
+        ):
+            with self.subTest(adapter=adapter):
+                body = snap(device=None, adapter=adapter)
+                self.assertIn("PCI " + expected, describe(_view(), Playback(1, [1.0], timed=False), body))
+
     def test_processes_and_gpus_follow_the_snapshot(self):
         first = snap(1.0, processes=[proc(1, "python.exe", 9 * GiB), proc(2, "ollama.exe", 2 * GiB)])
         second = snap(2.0, gpu="AMD Radeon", processes=[proc(3, "chrome.exe", GiB // 2)])

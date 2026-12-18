@@ -32,7 +32,7 @@ if sys.platform == "win32":
     BACKEND = "wddm"
 
     def enumerate_adapters(*, strict: bool = False) -> list[Adapter]:
-        """DXGI's adapters plus the TCC-mode NVIDIA GPUs it does not list."""
+        """DXGI's adapters plus the TCC/MCDM NVIDIA GPUs it does not list."""
         listed = dxgi.enumerate_adapters(strict=strict)  # a strict DXGI failure raises before NVML is asked
         return listed + tcc_adapters(listed)
 elif sys.platform == "darwin":
@@ -151,8 +151,10 @@ class Snapshot:
     process_status: str = ""  # amdgpu only: what the DRM process scan couldn't cover; empty when it saw everything
     host_status: str = ""  # WSL only: Windows host counters via interop -- ok | starting | off (...) | ...
     wsl_split: str = ""  # WSL only: why Linux rows have no (inferred) VRAM, when they don't
-    # False on an APU (amdgpu iGPU): its GTT is ordinary GPU memory, not spill from a full VRAM.
+    # Suppress spill warnings on integrated GPUs and with confirmed NVLink-C2C.
     shared_is_spill: bool = True
+    c2c_enabled: bool | None = field(default=None, kw_only=True)
+    mcdm_pdh: bool = field(default=False, kw_only=True)  # sample source, independent of KMT discovery
     counter_status: str = ""  # Counter availability or adapter matching explanation
     counter_adapter_matched: bool | None = None  # Windows PDH LUID matched the selected DXGI adapter
     process_memory_available: bool = True
@@ -162,6 +164,12 @@ class Snapshot:
     @property
     def host_data(self) -> bool:
         return self.host_status.startswith("ok")
+
+    @property
+    def c2c_note(self) -> str:
+        if self.c2c_enabled is True:
+            return "NVLink-C2C enabled. Shared is CPU RAM on a fast link. Residency alone cannot show spill."
+        return ""
 
     @property
     def vram_free(self) -> int | None:
@@ -219,17 +227,8 @@ def ordered_adapters(adapters: list[Adapter]) -> list[Adapter]:
     """List all hardware adapters; retain NVIDIA-first ordering for existing users. TCC GPUs come last, so
     adding one never changes the index of a GPU that Windows lists."""
     return sorted((a for a in adapters if not a.software),
-                  key=lambda a: (isinstance(a, TccAdapter), a.vendor_id != VENDOR_NVIDIA, -a.dedicated_vram, a.luid))
-
-
-def _wddm_bdf(pci_bus) -> tuple[int, int, int] | None:
-    """An NVML PCI address in WDDM's ADAPTERADDRESS form. Windows puts the PCI segment above the 8-bit
-    bus (segment 15 bus 1 is bus 0xF01), so domain-0 addresses are unchanged."""
-    identity = _pci_identity(pci_bus)
-    if identity is None:
-        return None
-    domain, (bus, device, function) = identity
-    return domain << 8 | bus, device, function
+                  key=lambda a: (isinstance(a, TccAdapter), a.vendor_id != VENDOR_NVIDIA, -a.dedicated_vram,
+                                 a.pci_key if isinstance(a, TccAdapter) else a.luid))
 
 
 def select_nv_device(adapter: Adapter | None, devices: list[NvDevice], gpu_index: int,
@@ -246,22 +245,19 @@ def select_nv_device(adapter: Adapter | None, devices: list[NvDevice], gpu_index
             return matches[0] if len(matches) == 1 else None
         if adapter.pci_address is None:
             return None
-        # MCDM telemetry is ineligible for a DXGI adapter below, so its known compute-only
-        # adapter cannot make a WDDM peer at the same BDF in another PCI domain ambiguous.
-        if adapters is not None and sum(a.pci_address == adapter.pci_address for a in adapters
-                                        if not (isinstance(a, TccAdapter) and a.driver_model == "MCDM")) != 1:
+        # A DXGI-listed MCDM GPU has no synthetic peer. Require the full PCI location to
+        # identify exactly one Windows adapter and one NVML device, regardless of driver model.
+        if adapters is not None and sum(a.pci_location == adapter.pci_location for a in adapters) != 1:
             return None
-        matches = [d for d in devices if _wddm_bdf(d.pci_bus) == adapter.pci_address and d.driver_model != "MCDM"]
-        if len(matches) == 1:
-            return matches[0]
-        return None
+        matches = [d for d in devices if _pci_identity(d.pci_bus) == adapter.pci_location]
+        return matches[0] if len(matches) == 1 else None
     matches = [d for d in devices if d.index == gpu_index]
     return matches[0] if len(matches) == 1 else None
 
 
-def _llm_wanted(row, shared_is_spill: bool) -> bool:
+def _llm_wanted(row, separate_vram: bool) -> bool:
     """Whether a process row gets an LLM breakdown: an AI-kind process with models (or kind LLM),
-    not diffusion, and with measured GPU memory. Where spilled system memory is a counter of its own
+    not diffusion, and with measured GPU memory. Where system memory is a counter of its own
     (WDDM, discrete DRM cards) both the dedicated and shared counters must be present; on an integrated
     GPU system memory is the memory and there is no spill counter, so dedicated alone suffices.
     Independent model evidence or a recognized LLM runtime can still supply metadata or API discovery
@@ -275,7 +271,7 @@ def _llm_wanted(row, shared_is_spill: bool) -> bool:
         return False
     if not row.gpu.attributed and row.gpu.inferred_by:
         return True
-    need = {"dedicated", "shared"} if shared_is_spill else {"dedicated"}
+    need = {"dedicated", "shared"} if separate_vram else {"dedicated"}
     return need <= row.gpu.available
 
 
@@ -302,7 +298,7 @@ class Collector:
         self._windows_driver = (adapter_driver_version(self.adapter.device_instance_id)
                                 if BACKEND == "wddm" and self.adapter else "")
         with ExitStack() as resources:
-            if isinstance(self.adapter, TccAdapter):  # no Windows counters exist for it: NVML is the source
+            if isinstance(self.adapter, TccAdapter):
                 self.nvml = Nvml()
                 resources.callback(self.nvml.close)
                 self.counters = TccCounters(self.adapter, self.nvml)
@@ -380,6 +376,12 @@ class Collector:
             except (psutil.Error, OSError):
                 pass
         return [port for ppid in d.parents for port in self.inspector.exclusive_ports(ppid)]
+
+    def _active_counters(self):
+        counters = getattr(self, "counters", None)
+        if isinstance(counters, TccCounters) and counters.using_pdh:
+            return counters.pdh
+        return counters
 
     def _vllm_parents(self, d: ProcDetail, depth: int = 2) -> list[ProcDetail]:
         """Verify ancestry once per sample. Listener ownership is a separate check."""
@@ -461,8 +463,10 @@ class Collector:
         total = (((nv.mem_total or 0) if nv else 0) if BACKEND == "metal" else
                  (nv.mem_total if nv else 0) or (self.adapter.dedicated_vram if self.adapter else 0))
 
+        counters = self._active_counters()
+        mcdm_pdh = isinstance(self.counters, TccCounters) and self.counters.using_pdh
         used = int(a.dedicated) if a and a.dedicated is not None else (
-            int(nv.mem_used) if BACKEND != "wddm" and nv and nv.mem_used is not None else None)
+            int(nv.mem_used) if (BACKEND != "wddm" or mcdm_pdh) and nv and nv.mem_used is not None else None)
         snap = Snapshot(
             taken=time.time(), adapter=self.adapter, adapters=self.adapters, nv=nv,
             driver=(self._mac_driver
@@ -475,9 +479,17 @@ class Collector:
             shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend,
             shared_is_spill=not (integrated_gpu or (self.drm_card is not None and self.drm_card.integrated)),
         )
+        snap.mcdm_pdh = mcdm_pdh
+        # C2C changes spill warnings only. Shared RAM remains separate from the local VRAM budget.
+        separate_vram = snap.shared_is_spill
+        if (BACKEND in ("wddm", "wsl") and self.adapter and self.adapter.vendor_id == VENDOR_NVIDIA
+                and nv and nv.source == "NVML"):
+            snap.c2c_enabled = self.nvml.c2c_enabled(nv)
+            if snap.c2c_enabled is True:
+                snap.shared_is_spill = False
 
-        fallbacks = getattr(self.counters, "fallback_counters", None)
-        missing_dedicated = getattr(self.counters, "dedicated_counter_missing", False) is True
+        fallbacks = getattr(counters, "fallback_counters", None)
+        missing_dedicated = getattr(counters, "dedicated_counter_missing", False) is True
         if BACKEND == "wddm" and (missing_dedicated or
                                   (isinstance(fallbacks, set) and "dedicated" in fallbacks)):
             snap.process_memory_available = False
@@ -498,12 +510,27 @@ class Collector:
                 snap.process_memory_available = False
         if BACKEND == "wddm" and self.adapter:
             snap.counter_adapter_matched = luid in per_luid or luid in adapters
-            if isinstance(self.adapter, TccAdapter):
+            if mcdm_pdh:
+                snap.counter_status = "MCDM compute-only GPU: Windows PDH counters."
+                if a is None or a.dedicated is None:
+                    snap.counter_status += " PDH adapter VRAM unavailable; using NVML if available."
+                if a is None or a.shared is None:
+                    snap.counter_status += " Adapter shared memory is unavailable."
+                if not any("dedicated" in g.available for g in procs.values()):
+                    snap.process_memory_available = False
+                    snap.counter_status += " No Local Usage readings. Attributed VRAM is unknown."
+                if procs and not any("shared" in g.available for g in procs.values()):
+                    snap.counter_status += " No Non Local Usage readings."
+                if procs and not any("engine" in g.available for g in procs.values()):
+                    snap.counter_status += " Process engine readings are unavailable."
+            elif isinstance(self.adapter, TccAdapter):
                 snap.counter_status = (
                     f"{self.adapter.driver_model} compute-only GPU: VRAM and processes come "
                     "from NVML. Per-process engine load, shared memory and commit are n/a, and per-process VRAM "
                     "is n/a when the driver does not report it." if snap.counter_adapter_matched else
                     f"NVML could not read this {self.adapter.driver_model} GPU; VRAM and processes are unavailable.")
+                if self.adapter.has_pdh_luid:
+                    snap.counter_status = "Windows PDH counters unavailable. " + snap.counter_status
             elif not snap.counter_adapter_matched:
                 snap.counter_status = ("Windows GPU counters could not be matched to the selected adapter; "
                                        "VRAM and processes are unavailable. The adapter may be temporarily "
@@ -512,7 +539,7 @@ class Collector:
                 snap.counter_status = ("Some Windows adapter memory counters are unavailable; "
                                        "GPU-PV VMs may not expose them.")
             if (nv is None and self.adapter.vendor_id == VENDOR_NVIDIA and self.adapter.pci_address
-                    and any(_wddm_bdf(b) == self.adapter.pci_address for b in nvml_mod.LOST)):
+                    and any(_pci_identity(b) == self.adapter.pci_location for b in nvml_mod.LOST)):
                 snap.nv_lost = True
                 snap.counter_status = " ".join(filter(None, (
                     snap.counter_status, "NVIDIA telemetry stopped after this GPU was re-enabled; "
@@ -526,7 +553,7 @@ class Collector:
                 snap.counter_status = " ".join(filter(None, (
                     snap.counter_status, "Windows per-process dedicated memory counters are unavailable; "
                     "attributed VRAM is unknown.")))
-            if getattr(self.counters, "shared_counter_missing", False) is True:
+            if getattr(counters, "shared_counter_missing", False) is True:
                 snap.counter_status = " ".join(filter(None, (
                     snap.counter_status, "Windows per-process shared memory counters are unavailable; "
                     "shared memory and Paged are unknown.")))
@@ -624,7 +651,7 @@ class Collector:
                 continue
             if os.path.basename(row.detail.exe).lower() in ("handy.exe", "handy"):
                 row.handy = inspect_handy(row.detail.create_time)
-            if not _llm_wanted(row, snap.shared_is_spill):
+            if not _llm_wanted(row, separate_vram):
                 continue
             role = row.detail.vllm_role
             if role is VllmRole.PIPELINE_WORKER and not row.detail.has_model_evidence:
@@ -669,10 +696,10 @@ class Collector:
             # On an APU, GTT is the GPU's ordinary memory (often most of it), not spill: count it as held memory.
             unproven_owner = snap.backend == "nvml" and bool(row.gpu.inferred_by)
             held = 0 if unproven_owner else (
-                (row.gpu.shown_vram or 0) + (0 if snap.shared_is_spill else (row.gpu.shared or 0)))
-            # An integrated GPU (where shared memory is not spill) holds system RAM: it is no peer in a split.
+                (row.gpu.shown_vram or 0) + (0 if separate_vram else (row.gpu.shared or 0)))
+            # An integrated GPU holds system RAM: it is no peer in a split.
             other_vram, other_gpus, unread, unknown = (self._other_gpu_vram(per_luid, luid, row.pid, adapters)
-                                                       if snap.shared_is_spill else (0, 0, 0, 0))
+                                                       if separate_vram else (0, 0, 0, 0))
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
@@ -709,7 +736,7 @@ class Collector:
         with VRAM that is not measured (hidden by the driver, or an inferred owner): unknown there, not zero.
         An integrated GPU's system memory is not VRAM held here."""
         total, gpus, unread, unknown = 0, 0, 0, 0
-        counters = getattr(self, "counters", None)
+        counters = self._active_counters()
         status = getattr(counters, "process_status", None)
         failed = status if isinstance(status, dict) else {}
         host_procs = getattr(counters, "host_procs", None)
@@ -717,14 +744,16 @@ class Collector:
         dedicated_missing = getattr(counters, "dedicated_counter_missing", False) is True
         fallbacks = getattr(counters, "fallback_counters", None)
         dedicated_fallback = isinstance(fallbacks, set) and "dedicated" in fallbacks
-        tcc_selected = isinstance(self.adapter, TccAdapter) or isinstance(counters, TccCounters)
+        nvml_only = (isinstance(counters, TccCounters)
+                     or (isinstance(self.adapter, TccAdapter) and not self.adapter.has_pdh_luid))
         for adapter in self.adapters:
             if (adapter.luid == luid or getattr(adapter, "integrated_gpu", False)
                     or adapter.luid in self._integrated_keys):
                 continue
-            # TccCounters reads only its selected GPU, and Windows PDH never covers TCC/MCDM peers.
+            # NVML-only compute GPUs do not participate in the Windows PDH sample.
             if (adapter.luid in self._unread_keys or adapter.luid in failed
-                    or tcc_selected or isinstance(adapter, TccAdapter) or dedicated_missing):
+                    or nvml_only or (isinstance(adapter, TccAdapter) and not adapter.has_pdh_luid)
+                    or dedicated_missing):
                 unread += 1
                 continue
             peer_adapter = adapters.get(adapter.luid) if adapters is not None else None
@@ -811,7 +840,7 @@ class Collector:
         snap.procs.sort(key=lambda r: -(r.gpu.shown_vram or 0))
         snap.procs = host_rows[:at] + snap.procs + host_rows[at:]
 
-    def _attribute(self, snap: Snapshot, luid: int, contexts: list[float]) -> None:
+    def _attribute(self, snap: Snapshot, luid: int, contexts: list[float] | None) -> None:
         linux = [r for r in snap.procs if not r.host and not r.gpu.attributed]
         # This monitor holds a (0-byte) context too through NVML; AMD SMI only holds one if /dev/dxg stays open.
         holders = [(r.pid, r.detail.create_time) for r in linux]

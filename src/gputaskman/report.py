@@ -183,11 +183,12 @@ def to_dict(s: Snapshot) -> dict:
     if adapter is not None and s.backend == "drm" and s.nv and s.nv.driver_model == "radeon":
         adapter["dedicated_vram"] = None
         adapter["shared_system"] = None
-    if isinstance(s.adapter, TccAdapter):
-        adapter["pci_domain"] = s.adapter.pci_domain
+    if s.backend == "wddm" and s.adapter and s.adapter.pci_location:
+        adapter["pci_domain"], adapter["pci_address"] = s.adapter.pci_location
     procs = []
     for p in s.procs:
         wddm = has_wddm_counters(s, p)
+        pdh = wddm and (s.mcdm_pdh or not isinstance(s.adapter, TccAdapter))
         engines = has_engine_counters(s, p)
         item = {
             "pid": p.pid, "host": p.origin if p.host else None, "name": p.name, "kind": p.kind, "runtimes": p.detail.runtimes,
@@ -209,11 +210,9 @@ def to_dict(s: Snapshot) -> dict:
             "wddm_shared_usage_bytes": (int(p.gpu.wddm_shared_usage)
                                         if p.gpu.wddm_shared_usage is not None else None),
             "vram_counter_source": ("Dedicated Usage" if p.gpu.wddm_dedicated_usage is not None else
-                                    "Local Usage" if wddm and not isinstance(s.adapter, TccAdapter)
-                                    and "dedicated" in p.gpu.available else None),
+                                    "Local Usage" if pdh and "dedicated" in p.gpu.available else None),
             "shared_counter_source": ("Shared Usage" if p.gpu.wddm_shared_usage is not None else
-                                      "Non Local Usage" if wddm and not isinstance(s.adapter, TccAdapter)
-                                      and "shared" in p.gpu.available else None),
+                                      "Non Local Usage" if pdh and "shared" in p.gpu.available else None),
             "committed_bytes": int(p.gpu.committed) if wddm and "committed" in p.gpu.available else None,
             "paged_out_bytes": int(p.gpu.paged_out) if wddm and p.gpu.paged_available else None,
             "graphics_swapped_bytes": (int(p.gpu.graphics_swapped) if s.backend == "metal" and p.gpu.attributed
@@ -265,7 +264,7 @@ def to_dict(s: Snapshot) -> dict:
         "attributed": s.attributed, "backend": s.backend, "shared_is_spill": s.shared_is_spill,
         "host_status": s.host_status or None,
         "process_status": s.process_status or None,
-        "memory_note": intel_memory_note(s) or None,
+        "memory_note": intel_memory_note(s) or s.c2c_note or None, "c2c_enabled": s.c2c_enabled,
         "counter_status": s.counter_status or None, "counter_adapter_matched": s.counter_adapter_matched,
         "wsl_split": s.wsl_split or None, "device": nv, "processes": procs,
     }
@@ -317,6 +316,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(intel_memory_note(s))
     if s.counter_status:
         out.append(s.counter_status)
+    if s.c2c_note:
+        out.append(s.c2c_note)
     if nv and nv.source == "Windows WDDM":
         out.append(f"GPU {format_metric(nv.util_gpu, unit='%')}  ({WDDM_DEVICE_NOTE})")
     elif nv and unified_platform(s):

@@ -11,7 +11,9 @@ from unittest.mock import patch
 from gputaskman.cli import main
 from gputaskman.collector import Snapshot
 from gputaskman.diff import change, diff, load, match, to_text
+from gputaskman.dxgi import Adapter
 from gputaskman.report import to_dict
+from gputaskman.summary import split_runs
 from gputaskman.tcc import TccAdapter
 
 GiB = 1 << 30
@@ -269,6 +271,20 @@ class AdapterGuardTests(unittest.TestCase):
         d = self.pair(gpu_adapter(luid=0x4BB7), gpu_adapter(luid=0x5A01))  # a reboot, or the adapter was re-enabled
         self.assertEqual((d["adapter_check"], d["adapter_note"]), ("pci", None))
         self.assertNotIn("Warning", to_text(d))
+
+    def test_packed_windows_recordings_pair_with_split_pci_addresses(self):
+        old = snap([], 0, 0, adapter=gpu_adapter(pci=(0x401, 2, 3)))
+        a = Adapter(7, "RTX", 0x10de, 16 * GiB, 0, False, (0x401, 2, 3))
+        now = json.loads(json.dumps(to_dict(Snapshot(101, a, [a], None, "", "", 16 * GiB, 0, 0))))
+        self.assertEqual(now["adapter"]["pci_address"], [1, 2, 3])
+        self.assertEqual(now["adapter"]["pci_domain"], 4)
+        for before, after in ((old, now), (now, old)):
+            self.assertEqual(diff(before, after)["adapter_check"], "pci")
+        self.assertEqual(len(split_runs([old, now])), 1)
+        now["adapter"]["pci_domain"] = 0
+        with self.assertRaisesRegex(ValueError, "PCI domains"):
+            diff(old, now)
+        self.assertEqual(len(split_runs([old, now])), 2)
 
     def test_compute_domains_survive_json_without_device_telemetry(self):
         snapshots = []
