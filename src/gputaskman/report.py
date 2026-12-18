@@ -228,6 +228,8 @@ def to_dict(s: Snapshot) -> dict:
             item["mlx_model"] = p.detail.mlx_arg
         if p.detail.torch_arg:
             item["torch_model"] = p.detail.torch_arg
+        if not p.llm and p.detail.vllm_pipeline_worker:
+            item["vllm_note"] = VLLM_PIPELINE_NOTE
         if p.handy:
             item["handy"] = dataclasses.asdict(p.handy)
         if p.llm:

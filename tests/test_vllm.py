@@ -608,7 +608,9 @@ class VllmTests(unittest.TestCase):
                     self.assertEqual(row.kind, "LLM")
                     self.assertEqual(snap.attributed, 512 * MiB)
                     self.assertIn("vLLM pipeline worker", to_text(snap))
+                    item = to_dict(snap)["processes"][0]
                     if models:
+                        self.assertIn("API discovery skipped", " ".join(item["llm"]["notes"]))
                         self.assertIn("API discovery skipped", " ".join(row.llm.notes))
                         self.assertIsNone(row.llm.server)
                         self.assertIsNone(row.llm.server_source)
@@ -616,6 +618,8 @@ class VllmTests(unittest.TestCase):
                         self.assertEqual(row.llm.flags, {})
                     else:
                         self.assertIsNone(row.llm)
+                        self.assertNotIn("llm", item)
+                        self.assertIn("API discovery skipped", item["vllm_note"])
 
     def test_unclear_ancestry_or_listeners_never_probe(self):
         for reason in ("two servers", "shared port", "two ports", "unrelated parent",
