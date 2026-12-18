@@ -140,6 +140,7 @@ class ProcDetail:
     maps_time: float = 0.0  # when memory maps were last scanned
     scan_mem: float = 0.0  # process GPU memory (dedicated + shared) at that scan
     numa: NumaResidency | None = None  # cached with this process identity, independent of VRAM changes
+    numa_tried_at: float = 0.0  # last budgeted NUMA scan attempt, so timeouts rotate across peers
 
     @property
     def is_ai(self) -> bool:

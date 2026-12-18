@@ -1,5 +1,3 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
 """Linux NUMA placement on C2C systems. A resident mapping is not evidence of GPU access."""
 
 from __future__ import annotations
@@ -31,19 +29,27 @@ class NumaResidency:
 
 def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")) -> C2CTopology:
     """Only NVML can identify this GPU's HBM. Memory-only nodes can also belong to peers."""
+    if isinstance(gpu_node, bool) or (gpu_node is not None and (not isinstance(gpu_node, int) or gpu_node < 0)):
+        gpu_node = None
     cpu = {}
     memory_only = set()
+    offline_memory_only = set()
     try:
         for path in root.glob("node[0-9]*"):
+            if not path.name[4:].isdigit():
+                continue
             node = int(path.name[4:])
-            info = (path / "meminfo").read_text()
+            info = (path / "meminfo").read_text(encoding="utf-8")
             match = re.search(rf"^Node\s+{node}\s+MemTotal:\s+(\d+) kB$", info, re.M)
             if not match:
                 raise ValueError
             size = int(match[1]) * 1024
-            if not size:  # Zero-capacity placeholders can exist even with HBM hidden.
+            has_cpus = bool((path / "cpulist").read_text(encoding="utf-8").strip())
+            if not size:  # Zero-capacity placeholders can exist even with HBM hidden or offline.
+                if not has_cpus:
+                    offline_memory_only.add(node)
                 continue
-            if (path / "cpulist").read_text().strip():
+            if has_cpus:
                 cpu[node] = size
             else:
                 memory_only.add(node)
@@ -51,8 +57,11 @@ def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")
         return C2CTopology({}, None, "unknown", "Cannot read NUMA node capacities from sysfs")
     if not cpu:
         return C2CTopology({}, None, "unknown", "No CPU memory nodes visible in sysfs")
+    cpu = dict(sorted(cpu.items()))
     if gpu_node in memory_only:
         return C2CTopology(cpu, gpu_node, "online")
+    if gpu_node in offline_memory_only:
+        return C2CTopology(cpu, None, "not_exposed", f"NUMA node N{gpu_node} is offline in sysfs")
     if not memory_only and gpu_node is None:
         return C2CTopology(cpu, None, "not_exposed")
     return C2CTopology(cpu, None, "unknown", "NVML could not be paired with a memory-only NUMA node")
@@ -60,17 +69,21 @@ def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")
 
 def _node_bytes(lines: BinaryIO, deadline: float | None) -> dict[int, int]:
     totals = {}
+    saw_vma = False
     for line in lines:
         # A page-table walk can block inside the kernel. Stop between lines and discard partial totals.
         if deadline is not None and time.perf_counter() >= deadline:
             raise TimeoutError
         if not line.endswith(b"\n"):
             raise ValueError  # Incomplete record, even if the last page count looks valid.
-        if b" N" not in line:
+        if b" N" not in line and b" kernelpagesize_kB=" not in line:
             continue
         pages = {}
         unit = None
-        for token in line.split():
+        # Kernel seq_file_path escapes space/tab/newline/'=' in file=, not \v/\f/\r; split only on ' '.
+        for token in line[:-1].split(b" "):
+            if not token:
+                continue
             if token.startswith(b"N"):
                 match = re.fullmatch(rb"N(\d+)=(\d+)", token)
                 if not match or int(match[1]) in pages:
@@ -83,9 +96,10 @@ def _node_bytes(lines: BinaryIO, deadline: float | None) -> dict[int, int]:
                 unit = int(size) * 1024
         if not unit:
             raise ValueError
+        saw_vma = True
         for node, count in pages.items():
             totals[node] = totals.get(node, 0) + count * unit
-    if not totals:
+    if not totals and not saw_vma:
         raise ValueError
     return totals
 
@@ -109,7 +123,9 @@ def read_residency(pid: int, create_time: float, topology: C2CTopology,
         if deadline is not None and time.perf_counter() >= deadline:
             raise TimeoutError
     except TimeoutError:
-        return NumaResidency(None, None, now, "NUMA scan exceeded the refresh budget")
+        return NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
+    except (PermissionError, psutil.AccessDenied):
+        return NumaResidency(None, None, now, "Permission denied reading numa_maps")
     except (OSError, psutil.Error):
         return NumaResidency(None, None, now, "Cannot read numa_maps or verify the process")
     except ValueError:

@@ -161,7 +161,11 @@ GGUF kind is missing. It does not confirm the kind, GPU residency, or execution.
 candidates remain unproven; engine activity is measured per process, not per model.
 
 **Linux / WSL:** on native Linux, per-process VRAM and SM/encoder/decoder load come from NVML
-(no shared-memory or commit counters exist there, so those columns stay blank). **AMD GPUs on Linux**
+(no shared-memory or commit counters exist there, so those columns stay blank). On **Grace Hopper
+and Grace Blackwell** systems where NVML confirms NVLink-C2C, the device panel shows CPU NUMA
+capacities (and the selected GPU's HBM NUMA node when online in sysfs), and the inspector shows
+each local process's resident `/proc/<pid>/numa_maps` placement without adding CPU RAM or mapped
+HBM to VRAM or spill. **AMD GPUs on Linux**
 (`amdgpu`) use sysfs for the device and DRM fdinfo (`/proc/<pid>/fdinfo`) per process: VRAM,
 GTT (GPU memory in system RAM, shown as Shared), and gfx/compute/video engine time (`n/a` for a new client's
 first sample and for ROCm/HIP processes: their compute runs on `/dev/kfd` queues the kernel doesn't time per

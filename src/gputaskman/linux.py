@@ -325,7 +325,7 @@ class LinuxCounters:
     def c2c_topology(self, key: int) -> C2CTopology | None:
         """Probe once for the selected adapter. Never pair by index or by GPU name."""
         matches = [h for k, h in self._devices if k == key]
-        if self.wsl or len(matches) != 1:
+        if self.wsl or not key or len(matches) != 1:
             return None
         h = matches[0]
         try:
@@ -334,7 +334,8 @@ class LinuxCounters:
         except Exception:  # Older drivers or bindings without the C2C query.
             return None
         try:
-            node = N.nvmlDeviceGetNumaNodeId(h)
+            raw = N.nvmlDeviceGetNumaNodeId(h)
+            node = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
         except Exception:
             node = None
         return topology(node)

@@ -1,5 +1,3 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
 """Linux C2C discovery and placement, without GPU or procfs requirements."""
 
 import io
@@ -28,22 +26,29 @@ class TopologyTests(unittest.TestCase):
     def node(self, number, cpus="", kb=1024):
         path = self.root / f"node{number}"
         path.mkdir()
-        (path / "meminfo").write_text(f"Node {number} MemTotal:       {kb} kB\n")
-        (path / "cpulist").write_text(cpus + "\n")
+        (path / "meminfo").write_text(f"Node {number} MemTotal:       {kb} kB\n", encoding="utf-8")
+        (path / "cpulist").write_text(cpus + "\n", encoding="utf-8")
 
-    def test_two_cpu_nodes_and_empty_placeholders(self):
-        self.node(0, "0-71")
-        self.node(1, "72-143")
+    def test_two_cpu_nodes_sorted_and_offline_placeholders(self):
+        self.node(1, "72-143", kb=2048)
+        self.node(0, "0-71", kb=1024)
         self.node(4, kb=0)
-        self.assertEqual(grace.topology(None, self.root),
-                         grace.C2CTopology({0: MiB, 1: MiB}, None, "not_exposed"))
+        (self.root / "node0_note").write_text("ignored", encoding="utf-8")
+        topo = grace.topology(None, self.root)
+        self.assertEqual(topo, grace.C2CTopology({0: MiB, 1: 2 * MiB}, None, "not_exposed"))
+        self.assertEqual(list(topo.cpu_total_bytes), [0, 1])
+        self.assertEqual(grace.topology(-1, self.root), topo)
+        offline = grace.topology(4, self.root)
+        self.assertEqual(offline.hbm_status, "not_exposed")
+        self.assertIsNone(offline.hbm_node)
+        self.assertIn("N4 is offline", offline.reason)
 
     def test_only_the_paired_memory_node_is_hbm(self):
         self.node(0, "0-71")
         self.node(1)
         self.node(2)
         self.assertEqual(grace.topology(2, self.root), grace.C2CTopology({0: MiB}, 2, "online"))
-        for gpu_node in (None, 0, 9):
+        for gpu_node in (None, -1, True, 0, 9):
             t = grace.topology(gpu_node, self.root)
             self.assertEqual(t.hbm_status, "unknown")
             self.assertIsNone(t.hbm_node)
@@ -61,15 +66,20 @@ class TopologyTests(unittest.TestCase):
     def test_c2c_requires_a_unique_matching_device_and_native_linux(self):
         counters = linux.LinuxCounters.__new__(linux.LinuxCounters)
         counters.wsl = False
-        counters._devices = [(linux.pci_key("0000:01:00.0"), "other"), (KEY, "selected")]
+        counters._devices = [(0, "zero"), (linux.pci_key("0000:01:00.0"), "other"), (KEY, "selected")]
         with patch.object(linux, "N") as nv, patch.object(linux, "topology", return_value=ONLINE) as probe:
             nv.nvmlDeviceGetPciInfo.return_value.busId = BUS.encode()
             mode = nv.nvmlDeviceGetC2cModeInfoV
             mode.return_value.isC2cEnabled = 1
             nv.nvmlDeviceGetNumaNodeId.return_value = 1
+            self.assertIsNone(counters.c2c_topology(0))
             self.assertEqual(counters.c2c_topology(KEY), ONLINE)
             mode.assert_called_once_with("selected")
             probe.assert_called_once_with(1)
+            for sentinel in (-1, True):
+                nv.nvmlDeviceGetNumaNodeId.return_value = sentinel
+                counters.c2c_topology(KEY)
+                probe.assert_called_with(None)
             nv.nvmlDeviceGetNumaNodeId.side_effect = RuntimeError
             counters.c2c_topology(KEY)
             probe.assert_called_with(None)
@@ -96,18 +106,23 @@ class ResidencyTests(unittest.TestCase):
             ps.return_value.create_time.return_value = start
             return grace.read_residency(42, 12, ONLINE, deadline)
 
-    def test_page_size_per_mapping_and_peer_exclusion(self):
+    def test_page_size_per_mapping_control_chars_in_path_and_zero_resident_vmas(self):
         r = self.read(b"1000 default\n"
-                      b"2000 default file=/tmp/N1=3 N0=1 N1=2 kernelpagesize_kB=64\n"
+                      b"2000 default file=/tmp/N1=3\x0bN1\x0cN2\rN3\\040space\\075eq N0=1 N1=2 kernelpagesize_kB=64\n"
                       b"3000 bind:0 anon=3 N0=3 kernelpagesize_kB=4\n"
                       b"4000 default huge N1=1 N2=5 kernelpagesize_kB=2048\n")
         self.assertEqual(r.cpu_bytes, {0: (64 + 3 * 4) * 1024})
         self.assertEqual(r.hbm_bytes, 2 * 65536 + 2 * MiB)
         self.assertEqual(self.read(b"1000 default N0=1 kernelpagesize_kB=64\n").hbm_bytes, 0)
+        swapped = self.read(b"1000 default swapcache=4 kernelpagesize_kB=64\n")
+        self.assertEqual(swapped.cpu_bytes, {0: 0})
+        self.assertEqual(swapped.hbm_bytes, 0)
+        self.assertEqual(swapped.reason, "")
 
     def test_missing_or_invalid_counts_do_not_return_partial_totals(self):
         self.assertIsNone(self.read(b"").cpu_bytes)
         self.assertIsNone(self.read(b"1000 default\n").cpu_bytes)
+        self.assertIsNone(self.read(b"1000 default kernelpagesize_kB=0\n").cpu_bytes)
         prefix = b"1000 default N0=4 kernelpagesize_kB=64\n2000 default "
         for line in (b"N0=4\n", b"N0=x kernelpagesize_kB=4\n", b"N0=1 N0=2 kernelpagesize_kB=4\n",
                      b"N1=3 kernelpagesize_kB=0\n", b"N1=3 kernelpagesize_kB=6"):
@@ -117,17 +132,20 @@ class ResidencyTests(unittest.TestCase):
                 self.assertIsNone(r.hbm_bytes)
                 self.assertTrue(r.reason)
 
-    def test_budget_expired_during_walk(self):
+    def test_budget_expired_during_walk_leaves_sampled_at_unset(self):
         with patch.object(grace.time, "perf_counter", side_effect=[1, 2, 3]):
             r = self.read(b"1000 default N0=1 kernelpagesize_kB=64\n" * 2, deadline=3)
         self.assertIsNone(r.cpu_bytes)
+        self.assertIsNone(r.sampled_at)
         self.assertIn("budget", r.reason)
 
     def test_protected_or_replaced_process(self):
         with patch("builtins.open", side_effect=PermissionError) as read:
             self.assertIsNone(grace.read_residency(42, 0, ONLINE).cpu_bytes)
             read.assert_not_called()
-            self.assertIsNone(grace.read_residency(42, 12, ONLINE).cpu_bytes)
+            denied = grace.read_residency(42, 12, ONLINE)
+            self.assertIsNone(denied.cpu_bytes)
+            self.assertIn("Permission denied", denied.reason)
             read.assert_called_once_with("/proc/42/numa_maps", "rb")
         r = self.read(b"1000 default N0=1 kernelpagesize_kB=64\n", start=13)
         self.assertIsNone(r.cpu_bytes)
@@ -140,20 +158,20 @@ class PlacementCollectorTests(unittest.TestCase):
         self.enterContext(patch.object(collector, "Nvml", return_value=Mock(ok=False)))
         self.enterContext(patch.object(collector, "AmdSmi"))
         self.enterContext(patch.object(collector, "Adl"))
-        counters = self.enterContext(patch.object(collector, "GpuCounters")).return_value
-        counters.drm = None
-        counters.c2c_topology.return_value = ONLINE
+        self.counters = self.enterContext(patch.object(collector, "GpuCounters")).return_value
+        self.counters.drm = None
+        self.counters.c2c_topology.return_value = ONLINE
         # Identical numeric PID in two namespaces. Only the local row has a /proc entry.
         local = ProcGpu(attributed=False, inferred=700 * MiB, inferred_by="order", available=set())
-        counters.sample.return_value = ({KEY: {42: local}}, {})
-        counters.host_procs = {KEY: {42: ProcGpu(dedicated=700 * MiB)}}
+        self.counters.sample.return_value = ({KEY: {42: local}}, {})
+        self.counters.host_procs = {KEY: {42: ProcGpu(dedicated=700 * MiB)}}
         adapter = Adapter(KEY, "GPU", VENDOR_NVIDIA, 96 << 30, 0, False)
         self.c = collector.Collector(adapters=[adapter], host=False)
-        counters.c2c_topology.assert_called_once_with(KEY)
+        self.counters.c2c_topology.assert_called_once_with(KEY)
         self.c.inspector._refresh_ports = Mock()
         self.c.inspector.needs_scan = Mock(return_value=False)
         self.start = self.enterContext(patch("gputaskman.procinfo._create_time", return_value=12))
-        self.c.inspector._new = lambda pid: ProcDetail(pid, "client", create_time=self.start.return_value)
+        self.c.inspector._new = lambda pid: ProcDetail(pid, f"client-{pid}", create_time=self.start.return_value)
         self.reader = self.enterContext(patch.object(collector, "read_residency"))
 
     def test_refresh_with_flat_vram_and_pid_reuse(self):
@@ -185,3 +203,67 @@ class PlacementCollectorTests(unittest.TestCase):
         self.c.scan_budget = None
         self.c.sample()
         self.reader.assert_called_once_with(42, 12, ONLINE, None)
+
+    def test_timeout_does_not_starve_peers_or_wipe_verified_prior_readings(self):
+        self.counters.host_procs = {}
+        self.counters.sample.return_value = ({KEY: {
+            10: ProcGpu(dedicated=900 * MiB),
+            20: ProcGpu(dedicated=800 * MiB),
+        }}, {})
+        timed_out = grace.NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
+        first_10 = grace.NumaResidency({0: 2 * MiB}, 0, 100.0)
+        first_20 = grace.NumaResidency({0: 4 * MiB}, MiB, 101.0)
+        denied_10 = grace.NumaResidency(None, None, 107.0, "Permission denied reading numa_maps")
+        # Tick 100: PID 10 succeeds, PID 20 times out. Tick 101: PID 10 is cached, PID 20 runs immediately.
+        # Tick 105.8: PID 10 expires (PID 20 is still fresh until 106.0) and times out -> keeps verified first_10.
+        # Tick 105.9: PID 10 retries alone and gets denied_10 -> replaces first_10 immediately.
+        self.reader.side_effect = [first_10, timed_out, first_20, timed_out, denied_10]
+        with patch.object(collector.time, "time", return_value=100.0) as clock:
+            s0 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s0[10], first_10)
+            self.assertEqual(s0[20], timed_out)
+            clock.return_value = 101.0
+            s1 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s1[10], first_10)
+            self.assertEqual(s1[20], first_20)
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 20])
+            # Budget zero at 105.5s: PID 10 is stale but keeps its verified cached reading instead of flickering.
+            clock.return_value = 105.5
+            self.c.scan_budget = 0
+            s2 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s2[10], first_10)
+            # Mid-walk timeout at 105.8s also preserves first_10; a real error at 105.9s replaces it.
+            self.c.scan_budget = collector.Collector.SCAN_BUDGET
+            clock.return_value = 105.8
+            s3 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s3[10], first_10)
+            clock.return_value = 105.9
+            s4 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s4[10], denied_10)
+
+    def test_one_slow_timeout_rotates_behind_unattempted_peers(self):
+        self.counters.host_procs = {}
+        self.counters.sample.return_value = ({KEY: {
+            10: ProcGpu(dedicated=900 * MiB),
+            20: ProcGpu(dedicated=800 * MiB),
+        }}, {})
+        timed_out = grace.NumaResidency(None, None, None, "NUMA scan exceeded the refresh budget")
+        ok_20 = grace.NumaResidency({0: MiB}, 0, 101.0)
+        clock_ticks = [0.0]
+
+        def advance_when_10_times_out(pid, create_time, topo, deadline):
+            if pid == 10:
+                clock_ticks[0] += 0.20  # consumes the 0.15s scan budget
+                return timed_out
+            return ok_20
+
+        self.reader.side_effect = advance_when_10_times_out
+        with patch.object(collector.time, "time", return_value=100.0) as clock, \
+                patch.object(collector.time, "perf_counter", side_effect=lambda: clock_ticks[0]):
+            s0 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s0[10].reason, "NUMA scan exceeded the refresh budget")
+            self.assertEqual(s0[20].reason, "NUMA scan deferred")
+            clock.return_value = 101.0
+            s1 = {r.pid: r.numa for r in self.c.sample().procs}
+            self.assertEqual(s1[20], ok_20)
+            self.assertEqual([call.args[0] for call in self.reader.call_args_list], [10, 20, 10])

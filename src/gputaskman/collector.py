@@ -612,21 +612,44 @@ class Collector:
             if (row.pid in deep_pids and (deadline is None or time.perf_counter() < deadline)
                     and self.inspector.needs_scan(d, mem)):
                 self.inspector.scan(d, mem)
-            if self.c2c is not None:
-                # Pages can move between nodes with no change in the NVML counter.
-                if (d.numa is not None and d.numa.sampled_at is not None
-                        and 0 <= snap.taken - d.numa.sampled_at < ProcInspector.SCAN_MIN_GAP):
-                    row.numa = d.numa
-                elif row.pid in deep_pids and (deadline is None or time.perf_counter() < deadline):
-                    row.numa = d.numa = read_residency(row.pid, d.create_time, self.c2c, deadline)
-                else:
-                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
             row.kind = classify(d, g.engines)
             # Old Ollama: "ollama.exe runner ..."; newer Ollama: its own lib\ollama\llama-server.exe
             exe = d.exe.lower()
             if row.kind in AI_KINDS and ("\\ollama\\" in exe or "/ollama/" in exe or
                                          (d.name.lower().startswith("ollama") and "runner" in d.cmdline)):
                 ollama_runners.append(row)
+        if self.c2c is not None:
+            # Pages can move between nodes with no change in the NVML counter.
+            stale: list[ProcRow] = []
+            for row in local_rows:
+                d = row.detail
+                if (d.numa is not None and d.numa.sampled_at is not None
+                        and 0 <= snap.taken - d.numa.sampled_at < ProcInspector.SCAN_MIN_GAP):
+                    row.numa = d.numa
+                elif row.pid in deep_pids:
+                    stale.append(row)
+                elif d.numa is not None and d.numa.cpu_bytes is not None:
+                    row.numa = d.numa
+                else:
+                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
+            # Never-read processes go first, then least-recently-attempted so one slow walk cannot starve peers.
+            stale.sort(key=lambda r: (r.detail.numa is not None and r.detail.numa.cpu_bytes is not None,
+                                      r.detail.numa_tried_at))
+            for row in stale:
+                d = row.detail
+                if deadline is None or time.perf_counter() < deadline:
+                    d.numa_tried_at = snap.taken
+                    reading = read_residency(row.pid, d.create_time, self.c2c, deadline)
+                    if reading.sampled_at is None and d.numa is not None and d.numa.cpu_bytes is not None:
+                        row.numa = d.numa  # budget ran out mid-walk: keep the verified prior reading until next tick
+                    else:
+                        row.numa = reading
+                        if reading.sampled_at is not None:
+                            d.numa = reading
+                elif d.numa is not None and d.numa.cpu_bytes is not None:
+                    row.numa = d.numa
+                else:
+                    row.numa = NumaResidency(None, None, None, "NUMA scan deferred")
         for row in snap.procs:
             if row.host:
                 continue
