@@ -11,6 +11,7 @@ import json
 import math
 import re
 
+from .dxgi import split_pci
 from .llm import gb
 
 MiB = 1 << 20
@@ -199,6 +200,9 @@ def adapter_identity(s: dict) -> dict:
     domain = _num(a.get("pci_domain"))
     if domain is not None and 0 <= domain <= 0xffffffff:
         out["pci_domain"] = domain
+    elif s.get("backend") == "wddm" and "pci" in out and 0xff < pci[0] <= 0xffffffff:
+        # Older DXGI recordings stored the KMT segment and bus together, even without telemetry.
+        out["pci_domain"], out["pci"] = split_pci(out["pci"])
     else:
         # Older snapshots kept the full PCI address only in device telemetry.
         device = s.get("device")

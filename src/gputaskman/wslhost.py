@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from .pdh import (
     ENGINE_UNAVAILABLE_REASON, _ADAPTER_RE, _ENGINE_RE, _PROC_RE, AdapterGpu, ProcGpu,
-    _norm_engine, luid_key, valid_engine_counter,
+    _norm_engine, luid_key, valid_engine_counter, valid_memory_counter,
 )
 
 _POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -174,7 +174,7 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
                 elif (luid, pid) not in invalid_processes:
                     g.engines[_norm_engine(m[6])] += value
                     g.available.add("engine")
-        elif counter in _PROC_FIELDS:
+        elif counter in _PROC_FIELDS and valid_memory_counter(value):
             m = _PROC_RE.match(instance)
             if m:
                 luid, pid = luid_key(m[2], m[3]), int(m[1])
@@ -184,7 +184,7 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
                 g.available.add(attr)
                 if attr == "dedicated":
                     contexts[luid][pid].append(value)
-        elif counter in _ADAPTER_FIELDS:
+        elif counter in _ADAPTER_FIELDS and valid_memory_counter(value):
             m = _ADAPTER_RE.match(instance)
             if m:
                 a = adapters[luid_key(m[1], m[2])]

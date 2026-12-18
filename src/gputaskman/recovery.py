@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from .collector import VENDOR_NVIDIA, Collector, Snapshot, ordered_adapters, select_adapter
 from .dxgi import Adapter, enumerate_adapters
 from .nvml import mark_unsafe
+from .tcc import TccAdapter
 
 
 @dataclass
@@ -25,7 +26,7 @@ def _location(adapter: Adapter) -> tuple | None:
     # LUIDs may change after re-enabling. A unique PCI location plus device description
     # can bridge that change; never match by name or enumeration index alone.
     if adapter.pci_address is not None:
-        return adapter.pci_address, adapter.vendor_id, adapter.name
+        return adapter.pci_location, adapter.vendor_id, adapter.name
     return None
 
 
@@ -81,15 +82,17 @@ class LiveCollectors:
         remaining = list(adapters)
         for slot in self.slots:
             old = slot.adapter
-            if old is not None and old.vendor_id == VENDOR_NVIDIA and all(a.luid != old.luid for a in adapters):
-                mark_unsafe()
+            if (old is not None and old.vendor_id == VENDOR_NVIDIA
+                    and (not isinstance(old, TccAdapter) or old.has_pdh_luid)
+                    and all(a.luid != old.luid for a in adapters)):
+                mark_unsafe()  # only disappearance of a real Windows LUID signals possible driver loss
             match = next((a for a in remaining if old and a.luid == old.luid), None)
             if match is None and old is not None:
                 location = _location(old)
                 candidates = [a for a in remaining if location is not None and _location(a) == location]
                 if (len(candidates) == 1
-                        and sum(a.pci_address == old.pci_address for a in adapters) == 1
-                        and sum(s.adapter.pci_address == old.pci_address
+                        and sum(a.pci_location == old.pci_location for a in adapters) == 1
+                        and sum(s.adapter.pci_location == old.pci_location
                                 for s in self.slots if s.adapter) == 1):
                     match = candidates[0]
             if old is None and remaining:

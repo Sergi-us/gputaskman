@@ -20,7 +20,6 @@ from textual.worker import get_current_worker
 
 from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
-from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
 from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
@@ -55,14 +54,7 @@ def vram_prefix(s: Snapshot) -> str:
 
 def vram_tail(s: Snapshot) -> tuple[float | None, float | None]:
     """free and shared(RAM) for the end of the VRAM line; None for one that isn't shown."""
-    nv = s.nv
-    free = None
-    if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
-        nvml_memory = (s.backend == "nvml" or
-                       (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
-                                                (nv and nv.source == "NVML"))))
-        free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
-            None if nvml_memory else max(s.vram_total - s.vram_used, 0))
+    free = s.vram_free if s.shared_is_spill or s.c2c_enabled else None
     shared = s.shared_used if s.shared_used is not None and s.shared_used > 64 << 20 else None
     return free, shared
 
@@ -141,7 +133,7 @@ This display-only choice applies to all GPUs and resets to full when the app res
 | Layer | Source | Works for |
 |---|---|---|
 | **Device** telemetry | NVML, AMD ADL, optional AMD SMI, Intel WDDM activity on Windows; amdgpu or Intel (i915) sysfs on Linux | availability varies by GPU and driver |
-| **Per-process** VRAM, shared RAM, per-engine load | Windows WDDM counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM or DRM |
+| **Per-process** VRAM, shared RAM, per-engine load | Windows GPU counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM, matched MCDM or DRM |
 | **Which runtime** (CUDA, HIP, Vulkan, D3D12, ggml, ONNX, PyTorch...) | DLLs mapped in the process | everything |
 | **Which model file** | memory-mapped files + command line | llama.cpp, stable-diffusion.cpp, LM Studio, Ollama |
 | **Model name & kind** (LLM, decision, embedding, speech) | GGUF header, Ollama/LM Studio/Hugging Face stores, local server APIs | GGUF family |
@@ -204,7 +196,8 @@ process ("Local Usage" when available). The adapter counter is the total, not th
 **Shared** = GPU-accessible system RAM. This can include pinned host buffers or intentional
 allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
 the counter alone does not prove it. An LLM's Shared turns red only when its GPU has less
-than 10% of its VRAM free, or free VRAM is unknown.
+than 10% of its VRAM free, or free VRAM is unknown. On Windows and WSL2, confirmed NVLink-C2C
+suppresses this warning. Shared CPU RAM stays separate from local VRAM.
 
 **PAGED** on Windows is max(Total Committed - Local Usage - Non Local Usage, 0), an estimate of
 non-resident committed memory, not a measured eviction count or proof of pagefile activity.
@@ -702,6 +695,8 @@ class GpuTaskManager(App):
             legend.append("\n     " + intel_memory_note(s), style="grey62")
         if s.counter_status:
             legend.append("\n     " + s.counter_status, style="grey62")
+        if s.c2c_note:
+            legend.append("\n     " + s.c2c_note, style="grey62")
         if s.process_status:
             legend.append(f"\n     DRM process scan: {s.process_status}.", style="grey62")
 

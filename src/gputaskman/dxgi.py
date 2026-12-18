@@ -55,6 +55,10 @@ class Adapter:
     identity_status: str = ""
 
     @property
+    def pci_location(self):
+        return split_pci(self.pci_address) if self.pci_address else None
+
+    @property
     def root_display(self) -> bool:
         return self.device_instance_id.upper().startswith("ROOT\\DISPLAY\\")
 
@@ -105,6 +109,16 @@ class _AdapterAddress(ctypes.Structure):
 class _QueryAdapter(ctypes.Structure):
     _fields_ = [("handle", wintypes.UINT), ("kind", wintypes.UINT),
                 ("data", ctypes.c_void_p), ("size", wintypes.UINT)]
+
+
+class _AdapterInfo(ctypes.Structure):
+    _fields_ = [("handle", wintypes.UINT), ("luid", _LUID), ("sources", wintypes.ULONG),
+                ("precise", wintypes.BOOL)]
+
+
+class _EnumAdapters3(ctypes.Structure):
+    _fields_ = [("filter", ctypes.c_uint64), ("count", wintypes.ULONG),
+                ("adapters", ctypes.POINTER(_AdapterInfo))]
 
 
 class _DeviceInfoHeader(ctypes.Structure):
@@ -214,19 +228,67 @@ def _identify_adapter(adapter: Adapter) -> None:
         adapter.identity_status = "Windows PnP adapter name unavailable; device instance is known."
 
 
+def split_pci(address: tuple[int, int, int]) -> tuple[int, tuple[int, int, int]]:
+    """Windows ADAPTERADDRESS packs the PCI segment above the low eight bus bits on multi-domain hosts."""
+    bus, device, function = address
+    return bus >> 8, (bus & 0xff, device, function)
+
+
+def _query_address(gdi, handle: int) -> tuple[int, int, int] | None:
+    address = _AdapterAddress()
+    query = _QueryAdapter(handle, 6, ctypes.addressof(address), ctypes.sizeof(address))
+    if (gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)) != 0
+            or address.device > 31 or address.function > 7):
+        return None
+    return address.bus, address.device, address.function
+
+
+def compute_luids() -> dict[tuple[int, tuple[int, int, int]], int]:
+    """Unique compute-only PCI locations and LUIDs. IncludeComputeOnly also returns display GPUs."""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return {}  # the 32-bit KMT ABI pads pointers differently
+    try:
+        gdi = ctypes.WinDLL("gdi32")
+        enum, close = gdi.D3DKMTEnumAdapters3, gdi.D3DKMTCloseAdapter
+        request = _EnumAdapters3(1)  # D3DKMT_ENUMADAPTERS_FILTER.IncludeComputeOnly
+        if enum(ctypes.byref(request)) or not 0 < request.count <= 256:
+            return {}
+        entries = (_AdapterInfo * request.count)()
+        request.adapters = entries
+        if enum(ctypes.byref(request)):
+            return {}
+        found = []
+        try:
+            if request.count > len(entries):
+                return {}
+            for entry in entries[:request.count]:
+                flags = wintypes.UINT()
+                query = _QueryAdapter(entry.handle, 15, ctypes.addressof(flags), ctypes.sizeof(flags))
+                if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)) or not flags.value & (1 << 11):
+                    continue  # KMTQAITYPE_ADAPTERTYPE.ComputeOnly
+                address = _query_address(gdi, entry.handle)
+                luid = ((entry.luid.HighPart & 0xffffffff) << 32) | entry.luid.LowPart
+                if address is not None and luid:
+                    found.append((split_pci(address), luid))
+        finally:
+            for entry in entries[:request.count]:
+                if entry.handle:
+                    close(ctypes.byref(wintypes.UINT(entry.handle)))
+        return {pci: luid for pci, luid in found
+                if sum(p == pci or key == luid for p, key in found) == 1}
+    except (OSError, AttributeError):
+        return {}
+
+
 def adapter_pci_address(luid: int) -> tuple[int, int, int] | None:
-    """Obtain the WDDM adapter's bus/device/function; the PCI domain is not exposed."""
+    """Obtain the WDDM adapter's raw (possibly packed) bus/device/function."""
     try:
         gdi = ctypes.WinDLL("gdi32")
         opened = _OpenAdapter(_LUID(luid & 0xffffffff, ctypes.c_int32(luid >> 32).value), 0)
         if gdi.D3DKMTOpenAdapterFromLuid(ctypes.byref(opened)) != 0:
             return None
         try:
-            address = _AdapterAddress()
-            query = _QueryAdapter(opened.handle, 6, ctypes.addressof(address), ctypes.sizeof(address))
-            if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)) != 0:
-                return None
-            return address.bus, address.device, address.function
+            return _query_address(gdi, opened.handle)
         finally:
             gdi.D3DKMTCloseAdapter(ctypes.byref(wintypes.UINT(opened.handle)))
     except (OSError, AttributeError):

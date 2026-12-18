@@ -880,7 +880,8 @@ display driver, so Windows lists no adapter for it and publishes no GPU counters
 gputaskman asks NVML, once when it starts, for TCC and MCDM devices that DXGI did not list and adds them
 **after** the listed adapters, so no existing GPU number moves. `--list-gpus` marks them
 `TCC compute-only` or `MCDM compute-only` with their PCI address (including the PCI domain when
-nonzero), and `--gpu N` selects one. Adapter VRAM and each process's VRAM come from NVML. NVML documents per-process memory as always unavailable under WDDM
+nonzero), and `--gpu N` selects one. In TCC mode, adapter VRAM and each process's VRAM come from
+NVML. NVML documents per-process memory as always unavailable under WDDM
 (Windows manages it, not the NVIDIA driver), so a TCC GPU is where it should be reported; a process
 whose memory the driver does not report is `n/a`, never 0. Engine load, shared memory and commit are
 `n/a`, and no model breakdown is attempted because it needs the shared memory counter too. A TCC/MCDM GPU
@@ -900,12 +901,37 @@ The card appeared as GPU 2 (NVML index 1) with device telemetry. With `llama-ser
 and 9.43 GB (GiB). Engine load, shared and paged memory were `n/a`, as expected.
 ([#14](https://github.com/shanselman/gputaskman/issues/14))
 
-MCDM adapters use this same NVML path. Device pairing preserves the full PCI domain;
-JSON includes `adapter.pci_domain` for TCC/MCDM adapters even when telemetry is unavailable,
-so `diff` can distinguish GPUs with the same bus/device/function in different domains.
-Per-process memory remains unknown when the driver does not supply it.
+For **MCDM**, Windows can publish GPU counters even when DXGI omits the adapter. gputaskman asks
+[`D3DKMTEnumAdapters3`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_enumadapters3)
+to include compute-only adapters on 64-bit Windows. A unique match to the NVML MCDM device by PCI domain, bus, device
+and function supplies the Windows LUID shown in `--list-gpus`. Windows PDH then supplies adapter
+usage, charged `Local Usage` and `Non Local Usage`, commit and per-process engine counters where
+available. NVML still supplies device telemetry. Missing readings stay unknown independently.
+If PDH lacks adapter VRAM, the device's NVML reading can supply it. If no unique LUID or no matching
+PDH sample is available, the NVML-only path above applies.
 
-Live check: Windows ARM64, NVIDIA GB300, driver 621.01, MCDM, PCI 00000009:06:00.0,
+Windows JSON separates `adapter.pci_domain` from `adapter.pci_address` (bus, device, function) for
+both display and compute adapters with a known PCI location. Some systems put the domain above the
+low eight bus bits. `diff`, `summary` and `compare` recognize older recordings with that packed bus.
+
+On **Windows and WSL2**, `c2c_enabled` is the selected NVIDIA GPU's NVML NVLink-C2C mode
+(`true`, `false` or `null` if unknown). When enabled, `shared_is_spill` is false and the display
+and JSON `memory_note` explain the fast CPU memory link. This suppresses spill warnings. Shared RAM
+does not increase free HBM, attributed VRAM or a model's local memory budget. Residency cannot
+establish what the GPU accessed. WSL2 still matches Windows host counters by dedicated usage with
+`--gpu N`. Non-local bytes stay with the Windows VM worker. Guest rows never receive the VM's
+measured counters, and there is no guest NUMA scan.
+
+Contributor check on Windows 11 ARM64 and WSL2 with a GB300 (MCDM) and RTX PRO 6000 (WDDM),
+driver 621.21. A CUDA process held 1 GiB of device memory and 384 MiB of pinned host memory,
+first inside WSL2 and then natively. Windows showed about 1.61 GiB local and 522 MiB non-local
+on the VM worker, then 1.53 GiB and 522 MiB on the native process, including overhead. Both
+matched independent PDH readings. NVML reported C2C enabled only on the GB300. Process engines
+sometimes read 0% while NVML showed device activity. PDH also returned an invalid engine array
+on some samples. A separate mixed workload produced nonzero process engine readings in both
+gputaskman and the independent PDH capture. The sampling intervals differed.
+
+Earlier NVML-only check: Windows ARM64, NVIDIA GB300, driver 621.01, MCDM, PCI 00000009:06:00.0,
 alongside an RTX PRO 4000. Discovery, device memory, utilization, temperature, power,
 and existing compute-process enumeration worked. Per-process VRAM was unavailable.
 No controlled workload was launched, and the interactive UI was not visually validated.
@@ -1172,7 +1198,7 @@ using, and `sources` combines their evidence. Input tables (`token_embd`,
 | Question | Evidence | Confidence / limitation |
 |---|---|---|
 | How full and busy is the card? | WDDM adapter counters and NVML or AMD ADL/SMI | Measured; driver support varies by metric |
-| Which process uses GPU memory? | WDDM process counters; NVML on Linux and for TCC/MCDM GPUs | Measured accounting, not a resource ownership graph |
+| Which process uses GPU memory? | Windows process counters for WDDM and matched MCDM, NVML on Linux and for TCC or MCDM fallback | Measured accounting, not a resource ownership graph |
 | Which WSL process uses GPU memory? | Windows host counters for `vmwp.exe`, matched to Linux processes | Exact VM total; per-process owner inferred (`*`) or guessed (`?`) |
 | Which engines are active? | WDDM engine counters | CUDA can appear on the **3D** engine |
 | Which runtime is loaded? | Mapped DLL names | Detection, not proof that every library is doing GPU work |
@@ -1386,6 +1412,8 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Windows PnP driver-version lookup | 0.016 ms median, 0.019 ms max in 30 reads; first query 0.044 ms (Windows 11 ARM64 build 28000.3231, Snapdragon X2 Elite / Adreno X2-85, driver 32.0.163.2) | Once when a collector is created; reads the selected adapter's exact PnP `Driver` and `DriverVersion` registry values. Missing values stay unknown; other systems unmeasured |
 | Windows NVML handle reacquisition (no telemetry sample) | ~8.7 ms median, 9.3 ms max in 30 reads (Windows 11 build 26340, RTX 4080 SUPER, NVIDIA 630.20) | Every 5 s per active collector; retries initialization after NVML session-loss errors. Other drivers unmeasured |
 | Windows TCC/MCDM discovery (NVML init, device count, one driver-model read per GPU, shutdown) | First call in 15 fresh processes on the same machine, one WDDM GPU: median 37.6 ms, 27.8-43.8 ms. About 15 ms of that is the first `nvmlInit` (it loads `nvml.dll`), which NVML readings pay anyway; the added cost is one extra init-to-shutdown cycle, median 20.7 ms (13.3-30.3 ms). Later calls are cached (about 3 µs). A TCC GPU adds PCI, name and memory reads, which are unmeasured (no TCC hardware here) | Once per process on Windows, including `--list-gpus`; never repeated while running |
+| Windows MCDM discovery and counters | GB300 plus RTX PRO 6000, Windows 11 ARM64, driver 621.21. KMT enumeration, type, PCI and close took 1.18 ms first, 0.064 ms median over 30 warm reads. PDH open, prime and close took 1.15 ms median and sampling took 4.65 ms median | KMT only when NVML finds a missing MCDM adapter, at discovery and every 5 s in the TUI. One PDH query per matched collector, sampled each refresh |
+| NVML C2C mode | Same GB300 and driver, 30 warm reads. Median 0.013 ms on Windows and 0.006 ms in WSL2 | Once per refresh for the selected NVIDIA GPU with matched telemetry on Windows or WSL2 |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |
 | GGUF header, model-store manifests | ms, cached. A split model's parts are joined once per refresh from cached headers, and the joined model is cached until a part changes: `build_view` takes 0.30-0.39 ms (median) with 2 parts and 2.4-2.8 ms with 16 parts, all mapped (synthetic files, three series of 200 runs; Windows 11, Python 3.13) | Once per file / every 60 s |
@@ -1647,7 +1675,7 @@ downloads are bundled in this repository.
 | `wslhost.py` | WSL: interop check, Windows host counter stream, adapter pairing, context matching |
 | `macos.py` | macOS backend: IOKit device stats and per-process GPU time, `footprint` GPU memory poller, libproc memory maps |
 | `nvml.py` | NVIDIA device readings |
-| `tcc.py` | NVIDIA TCC/MCDM GPUs on Windows: finds the ones DXGI does not list, and reads their VRAM and per-process VRAM from NVML |
+| `tcc.py` | NVIDIA compute GPUs omitted by DXGI. Uses PDH for matched MCDM adapters and NVML for TCC and fallback |
 | `adl.py`, `amdsmi.py` | Optional AMD device readings |
 | `procinfo.py` | Runtime, mapped-file, and process discovery |
 | `stores.py` | Friendly names from Ollama, LM Studio, and Hugging Face model stores |

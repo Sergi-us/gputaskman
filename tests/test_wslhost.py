@@ -11,6 +11,8 @@ from unittest.mock import Mock, mock_open, patch
 
 from gputaskman import collector as collector_mod
 from gputaskman import wslhost
+from gputaskman.app import vram_tail
+from gputaskman.nvml import NvDevice
 from gputaskman.collector import Collector, ProcRow, Snapshot
 from gputaskman.dxgi import Adapter, VENDOR_AMD
 from gputaskman.llm import LlmView
@@ -500,6 +502,39 @@ class HostRowTests(unittest.TestCase):
                 self.assertIsNone(data["attributed"])
                 if status == "ok":
                     self.assertIn("attributed VRAM is unknown", data["counter_status"])
+
+    def test_c2c_preserves_free_hbm_and_vm_accounting(self):
+        host = parse_line(line([
+            ["dedicated usage", LUID, 180 * GiB], ["shared usage", LUID, 190 * GiB],
+            ["local usage", f"pid_22_{LUID}", 180 * GiB],
+            ["non local usage", f"pid_22_{LUID}", 190 * GiB],
+        ], {"22": "vmwp"}), now=time.time())
+        c = self.collector(FakeStream(host))
+        c.tracker, c.host_status = None, ""
+        c.adapter = Adapter(1, "GPU", 0x10de, 192 * GiB, 0, False)
+        c.adapters, c.gpu_index, c.scan_budget = [c.adapter], 0, None
+        c.counters = Mock(host_procs={})
+        c.counters.sample.return_value = ({1: {7: ProcGpu(attributed=False)}}, {1: AdapterGpu(180 * GiB)})
+        c.inspector = Mock()
+        c.inspector.get.return_value = ProcDetail(7, "python")
+        nv = NvDevice(index=1, mem_free=11 * GiB, pci_bus="00000009:06:00.0")
+        c.nvml = Mock(ok=True, driver="", cuda_version="")
+        for enabled in (True, False, None):
+            c.nvml.c2c_enabled.return_value = enabled
+            with self.subTest(enabled=enabled), patch.object(collector_mod, "BACKEND", "wsl"), \
+                    patch.object(collector_mod, "select_nv_device", return_value=nv):
+                s = c.sample()
+                self.assertEqual(vram_tail(s), (11 * GiB, 190 * GiB))
+                self.assertEqual(s.shared_is_spill, not enabled)
+                self.assertEqual("NVLink-C2C" in to_text(s), bool(enabled))
+                data = to_dict(s)
+                self.assertIs(data["c2c_enabled"], enabled)
+                self.assertEqual(data["attributed"], 180 * GiB)
+                vm, guest = data["processes"]
+                self.assertEqual((vm["shared_bytes"], vm["shared_counter_source"]), (190 * GiB, "Non Local Usage"))
+                self.assertIsNone(guest["shared_bytes"])
+                self.assertIsNone(guest["vram_bytes"])
+                self.assertIsNone(guest["gpu_pct"])
 
     def test_unmatched_adapter_has_unknown_attribution(self):
         snap = self.snap(used=12 * GiB)

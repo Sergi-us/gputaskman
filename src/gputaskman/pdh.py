@@ -24,6 +24,10 @@ ENGINE_UNAVAILABLE_REASON = (
 )
 
 
+def valid_memory_counter(value: float) -> bool:
+    return 0 <= value < 1 << 63  # excludes non-finite values and unsigned -1
+
+
 def valid_engine_counter(value: float) -> bool:
     return math.isfinite(value) and 0 <= value <= MAX_PROCESS_ENGINE_PERCENT
 
@@ -214,7 +218,7 @@ class GpuCounters:
         for attr in ("dedicated", "shared", "committed"):
             for name, val in self._read(attr):
                 m = _PROC_RE.match(name)
-                if m:
+                if m and valid_memory_counter(val):
                     p = proc(luid_key(m[2], m[3]), int(m[1]))
                     if attr in getattr(self, "fallback_counters", set()):
                         field_name = f"wddm_{attr}_usage"
@@ -254,7 +258,7 @@ class GpuCounters:
         for attr, key in (("dedicated", "a_dedicated"), ("shared", "a_shared")):
             for name, val in self._read(key):
                 m = _ADAPTER_RE.match(name)
-                if m:
+                if m and valid_memory_counter(val):
                     a = adapters[luid_key(m[1], m[2])]
                     setattr(a, attr, (getattr(a, attr) or 0.0) + val)
         return procs, adapters
