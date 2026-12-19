@@ -429,6 +429,38 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(guesses["X"].bytes, 0.4 * GiB)
         self.assertEqual(guesses["X"].confidence, "order")
 
+    def test_corrupt_or_partial_cache_file_is_ignored_cleanly(self):
+        bad_payloads = (
+            "[]",
+            "123",
+            json.dumps({"boot_id": "boot-1", "foreign": [1024.0], "luid": "bad"}),
+            json.dumps({"boot_id": "boot-1", "foreign": [1024.0], "luid": True}),
+            json.dumps({"boot_id": "boot-1", "foreign": "not-a-list", "luid": RTX}),
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                with open(self.path, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                t = self.make()
+                self.assertIsNone(t.luid)
+                self.assertEqual(t.cached_foreign, [])
+
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"boot_id": "boot-1", "foreign": [1024, NaN, Infinity, -5, true, 2048], "luid": 1}')
+        t = self.make()
+        self.assertEqual(t.luid, 1)
+        self.assertEqual(t.cached_foreign, [1024.0, 2048.0])
+
+    def test_parse_line_guards_malformed_sections_and_bool_values(self):
+        for payload in ('{"s": 123, "n": {}}', '{"s": [], "n": [1, 2]}', '{"s": {"a": 1}, "n": "bad"}'):
+            with self.subTest(payload=payload):
+                sample = parse_line(payload, now=1.0)
+                self.assertIsNotNone(sample)
+                self.assertEqual((sample.procs, sample.adapters, sample.names), ({}, {}, {}))
+        sample = parse_line(line([["local usage", f"pid_42_{LUID}", True]], {"42": "vmwp"}), now=1.0)
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.contexts[RTX][42], None)
+
 
 class FakeStream:
     def __init__(self, sample, status="ok"):
