@@ -37,6 +37,22 @@ class AscendTests(unittest.TestCase):
         self.assertEqual([r["bus"] for r in rows], ["0000:0a:00.0", "0000:0b:00.0"])
         self.assertIsNone(rows[0]["aicore"])
 
+    def test_parse_info_guards_malformed_numbers_and_non_zero_pci_domain_tails(self):
+        text = (
+            "| 0 310P3 | OK | NA --5 0 / 0 |\n"
+            "| 0 0 | 0001:0a:00.0 | \u00b2 12 / 100 |\n"
+            "| 1 310P3 | OK | NA -5 0 / 0 |\n"
+            "| 0 NA | 0001:0b:00.0 | 0 24 / 100 |\n"
+            "| 0 0 | 0001:0c:00.0 | 7 24 / 100 |\n"
+        )
+        rows = ascend.parse_info(text)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["bus"], "0001:0a:00.0")
+        self.assertIsNone(rows[0]["temp"])
+        self.assertIsNone(rows[0]["aicore"])
+        self.assertEqual((rows[1]["npu"], rows[1]["name"], rows[1]["temp"], rows[1]["aicore"]),
+                         (1, "310P3", -5, 7))
+
     def test_chip_keys_do_not_collide_with_other_pci_devices(self):
         self.assertNotEqual(ascend.chip_adapter_key("0000:0a:00.0", 0),
                             linux.pci_key("000a:00:00.0"))
