@@ -163,13 +163,17 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
             per_adapter[pid] = ProcGpu(available=set())
         return per_adapter[pid]
 
-    for row in data.get("s") or []:
+    rows = data.get("s")
+    for row in rows if isinstance(rows, list) else ():
         try:
             counter, instance = str(row[0]).lower(), str(row[1]).lower()
         except (TypeError, IndexError, KeyError):
             continue
         try:
-            value = float(row[2])
+            raw_val = row[2]
+            if isinstance(raw_val, bool):
+                raise TypeError("boolean counter value")
+            value = float(raw_val)
         except (TypeError, ValueError, OverflowError, IndexError, KeyError):
             if counter == "utilization percentage":
                 continue
@@ -201,7 +205,8 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
             if m:
                 memory.add(adapters[luid_key(m[1], m[2])], _ADAPTER_FIELDS[counter], value)
     memory.finish()
-    for pid, name in (data.get("n") or {}).items():
+    names = data.get("n")
+    for pid, name in (names.items() if isinstance(names, dict) else ()):
         try:
             sample.names[int(pid)] = str(name)
         except ValueError:
@@ -365,9 +370,17 @@ class ContextTracker:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-            if data.get("boot_id") == self.boot_id and self.boot_id:
-                self.cached_foreign = [float(v) for v in data["foreign"]]
-                self.luid = int(data["luid"])
+            if isinstance(data, dict) and data.get("boot_id") == self.boot_id and self.boot_id:
+                raw_foreign = data["foreign"]
+                raw_luid = data["luid"]
+                if not isinstance(raw_foreign, list) or isinstance(raw_luid, bool):
+                    raise TypeError("malformed cache entry")
+                foreign = [float(v) for v in raw_foreign
+                           if not isinstance(v, bool) and isinstance(v, (int, float))
+                           and math.isfinite(float(v)) and float(v) > 0]
+                luid = int(raw_luid)
+                self.cached_foreign = foreign
+                self.luid = luid
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
