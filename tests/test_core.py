@@ -2023,6 +2023,26 @@ class ModelTests(unittest.TestCase):
         self.assertEqual([(r.device, r.kind, r.bytes // MiB) for r in records], [("CUDA0", "weights", 100)])
         self.assertLess(elapsed, 5.0)
 
+    def test_malformed_or_overflowing_buffer_sizes_are_skipped(self):
+        huge = "9" * 400
+        text = "\n".join([
+            "load_tensors: CUDA0 model buffer size = 100 MiB",
+            "load_tensors: CUDA0 KV buffer size = 1.2.3 MiB",
+            "load_tensors: CUDA0 KV buffer size = . MiB",
+            f"load_tensors: CUDA0 compute buffer size = {huge} MiB",
+            'msg="kv cache" device=CUDA0 size="1.2.3 MiB"',
+            f'msg="compute graph" device=CUDA0 size="{huge} GiB"',
+            'msg="compute graph" device=CUDA0 size="25 MiB"',
+        ]) + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(text, encoding="utf-8")
+            records = parse_load_log(str(path))
+        self.assertEqual([(r.device, r.kind, r.bytes // MiB) for r in records], [
+            ("CUDA0", "weights", 100),
+            ("CUDA0", "compute", 25),
+        ])
+
 
 def gguf(arch: str, **meta) -> GgufInfo:
     md = {"general.architecture": arch}

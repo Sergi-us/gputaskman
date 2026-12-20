@@ -1,8 +1,9 @@
 # AGENTS.md
 
-Guide for coding agents and contributors changing gputaskman. The [README](README.md) explains
-what users see and why each number can or cannot be trusted. This file covers the rules the code
-must keep, where things live, and how to verify and ship changes.
+Guide for coding agents and contributors changing gputaskman. The [README](README.md) is the quick
+start. The [deep dive](DEEP-DIVE.md) explains what users see and why each number can or cannot be
+trusted. This file covers the rules the code must keep, where things live, and how to verify
+and ship changes.
 
 ## The one rule: provenance
 
@@ -40,15 +41,15 @@ these rules:
    already listens on.
 7. **Stay cheap.** Never call `psutil.open_files()` (it takes seconds per process). Memory-map scans
    are bounded by `Collector.SCAN_BUDGET` (150 ms per refresh) and cached per process; GGUF headers
-   and store manifests are cached. If you add a probe, measure its cost and add it to the README's
-   cost table.
+   and store manifests are cached. If you add a probe, measure its cost and add it to the
+   [probe cost table](DEEP-DIVE.md#probe-costs).
 8. **Never bundle driver libraries.** Vendor libraries come from the installed driver. The
    `FORBIDDEN` list in `tools/build_portable.py` enforces this for NVIDIA libraries; extend it for
    any new vendor.
 9. **Degrade with a reason.** A missing vendor library, a protected process, WSL interop being off,
    or an unpaired adapter reduces what is shown and says why. It must not crash or guess.
 10. **Hardware claims need hardware.** Say which machine, driver, and workload validated a
-    behavior, or label it as not validated. The README's live checks follow this pattern.
+    behavior, or label it as not validated. The [deep dive](DEEP-DIVE.md) live checks follow this pattern.
 
 ## Map
 
@@ -91,7 +92,7 @@ identify everything immediately; the TUI spreads scans across refreshes.
 | Probe a new local server API | `llm.py` `ServerProber` | GET only, short timeouts, the process's own ports |
 | Support an app that reads and closes its model | `handy.py` as the template | Read-only settings plus a bounded, mtime-cached log tail; never read transcription content. Generalize into data-driven adapters once a second app needs one |
 | Add a GPU vendor or backend | `dxgi.py`, `collector.py`, a new module | Pair devices by LUID or PCI bus ID, never by name or index; load vendor DLLs by absolute system path |
-| Add a column or JSON field | `report.py` and `app.py` | Follow the null rules above; update the README tables. If it is a measured byte count, consider adding it to `diff.py` `MEASURED` |
+| Add a column or JSON field | `report.py` and `app.py` | Follow the null rules above; update the [deep dive](DEEP-DIVE.md) tables. If it is a measured byte count, consider adding it to `diff.py` `MEASURED` |
 | Change snapshot comparison | `diff.py` | Works only on saved `--json` files, never live state. Compare measured fields directly; keep runtime-reported and estimated values in their own sections; an absent row is `not listed`, not zero. Refuse only when both snapshots name conflicting adapters (vendor, PCI address, a non-Windows key); when they cannot be compared, warn (`name-only`) instead, because a Windows LUID changes at boot and `diff` has no override flag. A PID whose two `started_at` values are both valid and more than `SAME_PROCESS_SECS` apart is a different process: no pairing rule may join it (unknown or malformed start times never conflict, so older snapshots pair as before) |
 | Change system RAM/CPU | `host.py` | Machine memory and load as the OS reports them: never GPU bytes, never added to `Snapshot.attributed`, and `diff` ignores it. Unknown is `None`/`null` and a failure carries a reason, never zeros. The JSON key is `system` because `host` already means the WSL Windows host. Windows uses the NT process list (psutil per process takes about 6 s per pass for 1,000 processes), checked against psutil at startup; CPU rates are keyed by `(pid, create_time)` so a reused PID never inherits another process's history (on the psutil path, `is_running()` is what makes psutil drop its cached object for a reused PID; keep that call) |
 | Change WSL matching | `wslhost.py` `ContextTracker` | Keep `tests/test_wslhost.py` replays passing; they are measured sequences |
@@ -186,5 +187,4 @@ Windows 11 with two Radeon AI PRO R9700 GPUs (WDDM; one llama-server split acros
 with measured VRAM on each GPU).
 Beyond the specific checks above, two discrete GPUs on Linux and two NVIDIA GPUs on Windows
 remain unvalidated, including a single model split across both GPUs.
-Hardware validation is also needed for Intel `xe` and Arc cards without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
-README.
+Hardware validation is also needed for Intel `xe` and Arc cards without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under [Next](DEEP-DIVE.md#next).
