@@ -473,6 +473,8 @@ class CounterTests(TccTestCase):
                 counters, _ = self.counters()
                 (g,) = counters.sample()[0][counters.adapter.luid].values()
                 self.assertFalse(g.attributed)
+                self.assertEqual(g.available, set())
+                self.assertIsNone(g.shown_vram)
 
     def test_mixed_available_and_hidden_entries_for_same_pid_clear_dedicated(self):
         for order in ([(100, GiB), (100, NOT_AVAILABLE)], [(100, NOT_AVAILABLE), (100, GiB)]):
@@ -483,7 +485,6 @@ class CounterTests(TccTestCase):
                 self.assertFalse(g.attributed)
                 self.assertEqual(g.available, set())
                 self.assertEqual(g.dedicated, 0.0)
-                self.assertEqual(g.available, set())
                 self.assertIsNone(g.shown_vram)
 
     def test_a_measured_zero_and_the_largest_signed_value_stay_measured(self):
