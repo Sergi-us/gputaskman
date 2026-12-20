@@ -274,6 +274,20 @@ class HelpScreen(ModalScreen):
 METAL_CHARTS = ("GPU", "VRAM")
 
 
+def _text_sort(value: str, row: ProcRow) -> tuple[bool, str, str, int]:
+    """Case-insensitive text order; blank/unknown text stays last, like unknown counters."""
+    text = value.strip().casefold()
+    return (not text, text, row.name.casefold(), row.pid)
+
+
+def _engine_sort(row: ProcRow, *names: str) -> tuple[bool, float, str, int]:
+    """Descending engine load; rows without engine counters rank last, never as a measured zero."""
+    if BACKEND == "metal" or "engine" not in row.gpu.available:
+        return (True, 0.0, row.name.casefold(), row.pid)
+    load = sum(row.gpu.engines.get(name, 0.0) for name in names)
+    return (False, -load, row.name.casefold(), row.pid)
+
+
 class GpuTaskManager(App):
     TITLE = "gputaskman"
     CSS = """
@@ -301,15 +315,29 @@ class GpuTaskManager(App):
         Binding("p", "pause", "Pause"),
         Binding("question_mark", "help", "Explain"),
     ]
-    SORTS = [("VRAM", lambda r: -(r.gpu.shown_vram or 0)), ("GPU%", lambda r: -r.gpu.gpu_pct),
+    # Starting at VRAM, left to right across the table's columns, wrapping back to PID then VRAM.
+    # RAM and CPU% are inserted before What's inside when the system section is enabled.
+    SORTS = [("VRAM", lambda r: -(r.gpu.shown_vram or 0)),
              ("Shared", lambda r: -r.gpu.shared),
              ("paged", lambda r: -(r.gpu.paged_out if r.gpu.graphics_swapped is None else r.gpu.graphics_swapped)),
-             ("name", lambda r: r.name.lower())]
+             ("GPU%", lambda r: -r.gpu.gpu_pct),
+             ("3D", lambda r: _engine_sort(r, "3d", "compute")),
+             ("Copy", lambda r: _engine_sort(r, "copy")),
+             ("Video", lambda r: _engine_sort(r, "decode", "encode", "video")),
+             ("inside", lambda r: _text_sort(r.inside, r)),
+             ("GPU", lambda r: (r.gpu_index is None, r.gpu_index if r.gpu_index is not None else 0,
+                                r.name.casefold(), r.pid)),
+             ("PID", lambda r: (r.pid, r.kind.casefold(), r.name.casefold())),
+             ("name", lambda r: r.name.lower()),
+             ("Kind", lambda r: _text_sort(r.kind, r)),
+             ("Runtime", lambda r: _text_sort(" ".join(r.detail.runtimes[:3]), r))]
     SYSTEM_SORTS = [("RAM", lambda r: (r.ram is None, -(r.ram or 0))),  # unknown last; a measured 0 is not unknown
                     ("CPU%", lambda r: (r.cpu is None, -(r.cpu or 0)))]
     # Which column each sort key orders (the sort lambdas above already set the direction).
-    SORT_COLUMNS = {"VRAM": "VRAM", "GPU%": "GPU%", "Shared": "Shared", "paged": "Paged",
-                    "name": "Process", "RAM": "RAM", "CPU%": "CPU%"}
+    SORT_COLUMNS = {"VRAM": "VRAM", "Shared": "Shared", "paged": "Paged", "GPU%": "GPU%",
+                    "3D": "3D", "Copy": "Copy", "Video": "Video", "RAM": "RAM", "CPU%": "CPU%",
+                    "inside": "What's inside", "GPU": "GPU", "PID": "PID", "name": "Process",
+                    "Kind": "Kind", "Runtime": "Runtime"}
     CHART_COLORS = {
         "GPU": "#4ade80",
         "SM clock": "#fb923c",
@@ -327,7 +355,11 @@ class GpuTaskManager(App):
         super().__init__()
         self.system = system
         self.vllm_endpoints = vllm_endpoints
-        self.sorts = self.SORTS + self.SYSTEM_SORTS if system else self.SORTS
+        if system:
+            at = next(i for i, (name, _) in enumerate(self.SORTS) if name == "inside")
+            self.sorts = list(self.SORTS[:at]) + list(self.SYSTEM_SORTS) + list(self.SORTS[at:])
+        else:
+            self.sorts = list(self.SORTS)
         self.host_sample: HostSample | None = None
         self.host_error: str | None = None
         self._sampler: HostSampler | None = None

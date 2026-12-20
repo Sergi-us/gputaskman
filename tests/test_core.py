@@ -4060,16 +4060,62 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                             if c.label.plain == k and c.label.style == "underline"]
 
                 self.assertEqual(underlined(), ["VRAM"])
+                present = set(table.columns)
                 for sort_name, column in GpuTaskManager.SORT_COLUMNS.items():
                     while app.sorts[app.sort_idx][0] != sort_name:
                         await pilot.press("s")
                         await pilot.pause()
-                    self.assertEqual(underlined(), [column])
+                    self.assertEqual(underlined(), [column] if column in present else [])
                     self.assertEqual(table.border_subtitle.split("  ·")[0], f"sort: {sort_name}")
                 await pilot.press("s")
                 await pilot.pause()
                 self.assertEqual(app.sort_idx, 0)
                 self.assertEqual(underlined(), ["VRAM"])
+
+    async def test_every_column_header_is_clickable_for_sorting(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+                sort_names = [name for name, _ in app.sorts]
+                column_sorts = {col: name for name, col in GpuTaskManager.SORT_COLUMNS.items()
+                                if name in sort_names and col in table.columns}
+                self.assertEqual(set(table.columns), set(column_sorts))
+                for column, sort_name in column_sorts.items():
+                    x = 0
+                    for col in table.ordered_columns:
+                        if col.key.value == column:
+                            break
+                        x += col.get_render_width(table)
+                    await pilot.click("#procs", offset=(x + 1, 0))
+                    await pilot.pause()
+                    self.assertEqual(app.sorts[app.sort_idx][0], sort_name)
+                    self.assertEqual(table.border_subtitle.split("  ·")[0], f"sort: {sort_name}")
+                    self.assertEqual(
+                        [k for k, c in table.columns.items()
+                         if c.label.plain == k and c.label.style == "underline"],
+                        [column],
+                    )
+
+    async def test_s_cycles_left_to_right_starting_from_vram(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s1, s2 = snapshot(), snapshot()
+                app.apply_all([s1, s2])
+                await pilot.pause()
+                expected = [name for name, _ in app.sorts]
+                self.assertEqual(expected[:4], ["VRAM", "Shared", "paged", "GPU%"])
+                seen = []
+                for _ in expected:
+                    seen.append(app.sorts[app.sort_idx][0])
+                    await pilot.press("s")
+                    await pilot.pause()
+                self.assertEqual(seen, expected)
+                self.assertEqual(app.sort_idx, 0)
+                self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
 
     async def test_clicking_the_sorted_column_reverses_the_order(self):
         with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
@@ -4097,14 +4143,66 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.sort_reverse)
                 self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20])
 
-                await click("Shared")
-                self.assertEqual(app.sorts[app.sort_idx][0], "Shared")
+                await click("PID")
+                self.assertEqual(app.sorts[app.sort_idx][0], "PID")
                 self.assertFalse(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20])
+                await click("PID")
+                self.assertTrue(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [20, 10])
 
                 await pilot.press("s")
                 await pilot.pause()
-                self.assertEqual(app.sorts[app.sort_idx][0], "paged")
+                self.assertEqual(app.sorts[app.sort_idx][0], "name")
                 self.assertFalse(app.sort_reverse)
+
+    async def test_multi_gpu_column_header_is_clickable_for_sorting(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s1, s2 = snapshot(), snapshot()
+                s2.procs[0].gpu.dedicated = 4 * GiB
+                app.apply_all([s1, s2])
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertIn("GPU", table.columns)
+                x = sum(col.get_render_width(table) for col in table.ordered_columns
+                        if col.key.value != "GPU")
+                await pilot.click("#procs", offset=(x + 1, 0))
+                await pilot.pause()
+                self.assertEqual(app.sorts[app.sort_idx][0], "GPU")
+                self.assertEqual(table.border_subtitle.split("  ·")[0], "sort: GPU")
+                self.assertEqual(
+                    [k for k, c in table.columns.items()
+                     if c.label.plain == k and c.label.style == "underline"],
+                    ["GPU"],
+                )
+
+    async def test_added_sort_keys_order_values_and_rank_unknowns_last(self):
+        def make(pid, name, kind, engines=None, available=None, runtimes=()):
+            gpu = ProcGpu(dedicated=GiB)
+            if engines is not None:
+                gpu.engines.update(engines)
+            if available is not None:
+                gpu.available = set(available)
+            return ProcRow(pid, name, kind, gpu, ProcDetail(pid, name, runtimes=list(runtimes)))
+
+        with patch("gputaskman.app.BACKEND", "wddm"):
+            keys = dict(GpuTaskManager.SORTS)
+            zero = make(1, "zero", "LLM", engines={})
+            high = make(2, "high", "video", engines={"compute": 60, "copy": 90, "decode": 80},
+                        runtimes=["onnx"])
+            low = make(3, "low", "compositor", engines={"3d": 5, "copy": 10, "encode": 5},
+                       runtimes=["cuda"])
+            unknown = make(4, "unknown", "other", engines={"copy": 100},
+                           available={"dedicated", "shared", "committed"})
+            rows = [unknown, low, zero, high]
+            for key in ("3D", "Copy", "Video"):
+                self.assertEqual([r.pid for r in sorted(rows, key=keys[key])], [2, 3, 1, 4], key)
+            self.assertEqual([r.pid for r in sorted(rows, key=keys["PID"])], [1, 2, 3, 4])
+            self.assertEqual([r.pid for r in sorted(rows, key=keys["Kind"])], [3, 1, 4, 2])
+            self.assertEqual([r.pid for r in sorted(rows, key=keys["Runtime"])], [3, 2, 4, 1])
+            self.assertEqual([r.pid for r in sorted(rows, key=keys["inside"])], [3, 2, 4, 1])
 
 
 

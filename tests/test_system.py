@@ -189,12 +189,14 @@ class SystemUiTests(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(140, 42)) as pilot:
                 app.apply_all([s], sample)
                 await pilot.pause()
-                for _ in GpuTaskManager.SORTS:
+                while app.sorts[app.sort_idx][0] != "RAM":
                     await pilot.press("s")
+                    await pilot.pause()
                 self.assertEqual(app.query_one("#procs").border_subtitle.split("  ·")[0], "sort: RAM")
                 self.assertEqual([k for k, c in app.query_one("#procs").columns.items() if c.label.style == "underline"], ["RAM"])
                 self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20, 40, 30])
                 await pilot.press("s")
+                await pilot.pause()
                 self.assertEqual(app.query_one("#procs").border_subtitle.split("  ·")[0], "sort: CPU%")
                 self.assertEqual([k for k, c in app.query_one("#procs").columns.items() if c.label.style == "underline"], ["CPU%"])
                 self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 40, 30, 20])
