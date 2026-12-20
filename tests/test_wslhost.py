@@ -111,6 +111,10 @@ class MatchTests(unittest.TestCase):
         self.assertIsNone(match_adapter(self.sample(1 * GiB), 5 * GiB))
         self.assertIsNone(match_adapter(self.sample(5.0 * GiB, 5.1 * GiB), 5.05 * GiB))
         self.assertIsNone(match_adapter(self.sample(5 * GiB), 0))
+        for bad in (float("nan"), float("inf"), float("-inf"), -100.0):
+            self.assertIsNone(match_adapter(self.sample(1 * GiB, 2 * GiB), bad), bad)
+            self.assertIsNone(match_adapter(self.sample(0.0), bad), bad)
+        self.assertEqual(match_adapter(self.sample(float("nan"), 5 * GiB), 5 * GiB), 2)
 
 
 class InteropTests(unittest.TestCase):
