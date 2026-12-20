@@ -87,8 +87,8 @@ def parse_flags(cmd: list[str]) -> dict:
 
 # (?<!\S) lets a match start only at the beginning of a token. Without it, a long run of non-space characters made
 # (\S+) retry from every position and backtrack through the rest of the run, which is quadratic.
-_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS|LoRA)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
-_OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="([\d.]+)\s*(GiB|MiB|KiB|B)"')
+_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS|LoRA)\s+buffer size\s*=\s*(\d+(?:\.\d+)?)\s*MiB")
+_OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|B)"')
 _LOG_TIMESTAMP = re.compile(
     r'^\s*(?:time="?|\[)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?'
     r'(?:Z|[+-]\d{2}:?\d{2})?)(?=[\s"\]]|$)'
@@ -182,13 +182,15 @@ def parse_load_log(path: str) -> list[LoggedBuffer]:
     for line in lines[start:]:
         m = _LLAMA_BUF.search(line)
         if m:
-            dev, kind, n = m[1].rstrip(":"), _KIND[m[2]], int(float(m[3]) * MiB)
+            dev, kind, raw_bytes = m[1].rstrip(":"), _KIND[m[2]], float(m[3]) * MiB
         else:
             m = _OLLAMA_BUF.search(line)
             if not m:
                 continue
-            dev, kind, n = m[2], _KIND[m[1]], int(float(m[3]) * _UNIT[m[4]])
-        out.append(LoggedBuffer(dev, kind, n, *_log_timestamp(line[:m.start()])))
+            dev, kind, raw_bytes = m[2], _KIND[m[1]], float(m[3]) * _UNIT[m[4]]
+        if not math.isfinite(raw_bytes):
+            continue
+        out.append(LoggedBuffer(dev, kind, int(raw_bytes), *_log_timestamp(line[:m.start()])))
     return out
 
 
