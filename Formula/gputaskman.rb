@@ -3,8 +3,8 @@ class Gputaskman < Formula
 
   desc "Per-process GPU memory and engine monitor"
   homepage "https://github.com/shanselman/gputaskman"
-  url "https://files.pythonhosted.org/packages/10/1c/18280ccea967c9ea2e85754e59bda9420d69790218432a8be0269ad40109/gputaskman-0.7.0.tar.gz"
-  sha256 "f68c61ae0c586c2470e85a249b2ae06f6036ccfe442a22f7823bc6baae35a59c"
+  url "https://files.pythonhosted.org/packages/be/66/c0921f82f135c6a526f4521c2915157545e21a3eac196708a201981029e4/gputaskman-0.8.0.tar.gz"
+  sha256 "00551aa60acb5f2e36d2b383ef2f0a646c01698780e3051eb07e52ab9831ed53"
   license "MIT"
 
   depends_on "python@3.13"
@@ -65,8 +65,8 @@ class Gputaskman < Formula
   end
 
   resource "gputaskman-wheel" do
-    url "https://files.pythonhosted.org/packages/8f/34/afd14fa414505e3e339cf0dec88d1be2099ac163e556ba68070f2fb96987/gputaskman-0.7.0-py3-none-any.whl"
-    sha256 "b6aa3e66833cffbb18db9b09041b5199ca14ab2b06959422f6435e64946989d1"
+    url "https://files.pythonhosted.org/packages/8a/a5/1a3a830b262fd89212df5a15cf62678e47bb8e39fcde8410aedcbc0dfe4c/gputaskman-0.8.0-py3-none-any.whl"
+    sha256 "4d57b4dbd406bd3c0141f4e68292bcdfaecaa73c3b5b44a513ac8aa034788f08"
   end
 
   def install
