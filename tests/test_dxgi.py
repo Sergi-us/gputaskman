@@ -22,6 +22,8 @@ STARDESK = "StarDesk Virtual Display Adapter"
 
 class IdentityApiTests(unittest.TestCase):
     def setUp(self):
+        dxgi._arrival_cache.clear()
+        self.addCleanup(dxgi._arrival_cache.clear)
         self.user, self.setup, self.gdi = Mock(), Mock(), Mock()
         self.user.DisplayConfigGetDeviceInfo.side_effect = self.get_name
         self.setup.SetupDiCreateDeviceInfoList.return_value = 123
@@ -224,8 +226,30 @@ class IdentityApiTests(unittest.TestCase):
         self.setup.SetupDiGetClassDevsW.return_value = ctypes.c_void_p(-1).value
         self.setup.SetupDiDestroyDeviceInfoList.reset_mock()
         with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable \\(error 87\\)"):
-            dxgi.adapter_identity(0x20452)
+            dxgi.adapter_identity(0x30452)
         self.setup.SetupDiDestroyDeviceInfoList.assert_not_called()
+
+    def test_display_arrival_scan_runs_once_per_luid(self):
+        target_luid = 0x20452
+        self._configure_arrival_fallback([(r"\\?\pci#dgpu#{1ca05180}", 0, target_luid, 702)])
+
+        def calls():
+            return (self.setup.SetupDiGetClassDevsW.call_count,
+                    self.setup.SetupDiEnumDeviceInterfaces.call_count,
+                    self.gdi.D3DKMTOpenAdapterFromDeviceName.call_count)
+
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        after_hit = calls()
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        self.assertEqual(calls(), after_hit)
+
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        after_miss = calls()
+        self.assertEqual(after_miss[0], after_hit[0] + 1)  # a different LUID still scans
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        self.assertEqual(calls(), after_miss)
 
     def test_display_arrival_empty_instance_raises_and_closes_handles(self):
         entries = [(r"\\?\pci#dgpu#{1ca05180}", 0, 0x20452, 901)]

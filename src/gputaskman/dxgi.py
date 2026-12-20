@@ -198,8 +198,21 @@ def _configure_setupapi(setup) -> None:
     setup.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
 
 
+# LUIDs change after a reboot or driver reset, so a per-process cache (misses included) is safe.
+_arrival_cache: dict[int, tuple[str, str] | None] = {}
+
+
 def _identity_from_display_arrival(luid: int) -> tuple[str, str] | None:
-    """Fall back to GUID_DISPLAY_DEVICE_ARRIVAL when DisplayConfig has no path for this LUID."""
+    """Fall back to GUID_DISPLAY_DEVICE_ARRIVAL when DisplayConfig has no path for this LUID.
+
+    Scans once per LUID per process; hits and misses are cached because rediscovery runs every 5 s.
+    """
+    if luid not in _arrival_cache:
+        _arrival_cache[luid] = _scan_display_arrival(luid)
+    return _arrival_cache[luid]
+
+
+def _scan_display_arrival(luid: int) -> tuple[str, str] | None:
     try:
         setup = ctypes.WinDLL("setupapi", use_last_error=True)
         gdi = ctypes.WinDLL("gdi32")
@@ -254,6 +267,11 @@ def _identity_from_display_arrival(luid: int) -> tuple[str, str] | None:
 
 def adapter_identity(luid: int) -> tuple[str, str]:
     """Resolve this exact LUID via DisplayConfig, falling back to GUID_DISPLAY_DEVICE_ARRIVAL.
+
+    DisplayConfig resolves the LUID without enumerating other devices. Only when it has no path
+    does a one-time per-LUID display-interface scan run (bounded to 256 interfaces, cached).
+    Fixed buffers and one call per property bound the work; OS calls themselves have no timeout.
+    A failed lookup leaves the DXGI description intact, with a reason supplied by the caller.
 
     Render-only GPUs (such as Optimus discrete GPUs without a connected display) can return an
     empty DisplayConfig path; matching GUID_DISPLAY_DEVICE_ARRIVAL interfaces by D3DKMT LUID
