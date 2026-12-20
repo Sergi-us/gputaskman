@@ -4047,6 +4047,30 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(app.screen_stack), 1)
                 self.assertFalse(app.paused)
 
+    async def test_sort_header_marks_the_active_column(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 42)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+
+                def underlined():
+                    return [k for k, c in table.columns.items()
+                            if c.label.plain == k and c.label.style == "underline"]
+
+                self.assertEqual(underlined(), ["VRAM"])
+                for sort_name, column in GpuTaskManager.SORT_COLUMNS.items():
+                    while app.sorts[app.sort_idx][0] != sort_name:
+                        await pilot.press("s")
+                        await pilot.pause()
+                    self.assertEqual(underlined(), [column])
+                    self.assertEqual(table.border_subtitle.split("  ·")[0], f"sort: {sort_name}")
+                await pilot.press("s")
+                await pilot.pause()
+                self.assertEqual(app.sort_idx, 0)
+                self.assertEqual(underlined(), ["VRAM"])
+
 
 
 class ExplainTests(unittest.TestCase):
