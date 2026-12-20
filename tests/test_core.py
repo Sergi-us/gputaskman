@@ -4071,6 +4071,41 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.sort_idx, 0)
                 self.assertEqual(underlined(), ["VRAM"])
 
+    async def test_clicking_the_sorted_column_reverses_the_order(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s = snapshot()
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+
+                async def click(column):
+                    x = 0
+                    for col in table.ordered_columns:
+                        if col.key.value == column:
+                            break
+                        x += col.get_render_width(table)
+                    await pilot.click("#procs", offset=(x + 1, 0))
+                    await pilot.pause()
+
+                await click("Process")
+                self.assertEqual(app.sorts[app.sort_idx][0], "name")
+                self.assertFalse(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [20, 10])
+                await click("Process")
+                self.assertTrue(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20])
+
+                await click("Shared")
+                self.assertEqual(app.sorts[app.sort_idx][0], "Shared")
+                self.assertFalse(app.sort_reverse)
+
+                await pilot.press("s")
+                await pilot.pause()
+                self.assertEqual(app.sorts[app.sort_idx][0], "paged")
+                self.assertFalse(app.sort_reverse)
+
 
 
 class ExplainTests(unittest.TestCase):

@@ -226,7 +226,7 @@ it is never GPU bytes and never added to a GPU total. `n/a` means the OS wouldn'
 row seen from WSL); `…` means one more sample is needed. Inside WSL they describe the Linux VM.
 `--no-system` hides them.
 
-Keys: `↑/↓` select · `s` sort (underlined column header) · `c` chart · `a` show all · `p` pause · `?` this help · `q` quit
+Keys: `↑/↓` select · `s` or click a column label to sort (click again to reverse; active header underlined) · `c` chart · `a` show all · `p` pause · `?` this help · `q` quit
 
 All eight trend charts are visible by default. They stack in narrow terminals and
 share rows when there is room. Click the **Charts** dropdown to show all charts or
@@ -342,6 +342,7 @@ class GpuTaskManager(App):
         self._row_snapshots: dict[str, Snapshot] = {}
         self.selected_key: str | None = None  # ProcRow.key: Linux and Windows host PIDs can collide
         self.sort_idx = 0
+        self.sort_reverse = False
         self._shown_sort: str | None = None
         self.show_all = False
         self.paused = False
@@ -411,6 +412,14 @@ class GpuTaskManager(App):
         for col in self._table_columns():
             label = Text(col, style="underline") if col == active else Text(col)
             t.add_column(label, key=col)
+        self._shown_sort = sort_name
+
+    def _mark_sort_column(self, t: DataTable, sort_name: str) -> None:
+        """Move the underline to the sorted column without rebuilding the table's columns."""
+        active = self.SORT_COLUMNS.get(sort_name)
+        for key, column in t.columns.items():
+            title = str(key.value)
+            column.label = Text(title, style="underline") if title == active else Text(title)
 
     @work(thread=True, exclusive=True)
     def poll(self) -> None:
@@ -496,11 +505,6 @@ class GpuTaskManager(App):
             else:
                 self.selected_key = self.selected_key[2:] if self.selected_key.startswith("0:") else None
         self.snapshots = snapshots
-        table = self.query_one("#procs", DataTable)
-        if multi and "GPU" not in table.columns:
-            table.add_column("GPU", key="GPU")
-        elif not multi and "GPU" in table.columns:
-            table.remove_column("GPU")
         self._row_snapshots = {}
         for index, snap in enumerate(snapshots):
             for row in snap.procs:
@@ -868,7 +872,7 @@ class GpuTaskManager(App):
             rows = [r for r in rows if not r.gpu.attributed or r.gpu.dedicated >= 32 << 20 or r.gpu.gpu_pct >= 1 or r.gpu.shared >= 64 << 20
                     or (r.gpu.wddm_dedicated_usage or 0) >= 32 << 20 or (r.gpu.wddm_shared_usage or 0) >= 64 << 20
                     or r.gpu.paged_out >= 128 << 20 or (r.gpu.graphics_swapped or 0) >= 128 << 20 or r.llm]
-        rows = sorted(rows, key=self.sorts[self.sort_idx][1])
+        rows = sorted(rows, key=self.sorts[self.sort_idx][1], reverse=self.sort_reverse)
         vm = next((i for i, r in enumerate(rows) if r.kind == "wsl-vm"), None)
         if vm is not None and self.sorts[self.sort_idx][0] == "VRAM":
             # Linux rows share the WSL VM row's total: keep them under it, ordered by their inferred sizes.
@@ -900,12 +904,14 @@ class GpuTaskManager(App):
             rows = [r for r in rows if not (
                 self._row_snapshots[r.key].backend == "wsl" and not r.host and r.gpu_index != 0)]
         if len(self.snapshots) > 1 and not any(snap.backend == "wsl" for snap in self.snapshots):
-            rows.sort(key=self.sorts[self.sort_idx][1])
+            rows.sort(key=self.sorts[self.sort_idx][1], reverse=self.sort_reverse)
         keep = self.selected_key
         sort_name = self.sorts[self.sort_idx][0]
-        if sort_name != self._shown_sort:  # only rebuild headers when the sort key changes
-            self._set_columns(t, sort_name)
-            self._shown_sort = sort_name
+        if [str(key.value) for key in t.columns] != self._table_columns():
+            self._set_columns(t, sort_name)  # GPU column appeared or disappeared
+        elif sort_name != self._shown_sort:
+            self._mark_sort_column(t, sort_name)
+        self._shown_sort = sort_name
         t.clear()
 
         def pct(v: float | None) -> Text:
@@ -1155,8 +1161,25 @@ class GpuTaskManager(App):
             self.selected_key = str(event.row_key.value)
             self.render_inspector()
 
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        """Clicking a column label sorts by that column."""
+        column = str(event.column_key.value)
+        sort_name = next((name for name, col in self.SORT_COLUMNS.items() if col == column), None)
+        names = [name for name, _ in self.sorts]
+        if sort_name is None or sort_name not in names:
+            return
+        index = names.index(sort_name)
+        if index == self.sort_idx:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_idx = index
+            self.sort_reverse = False
+        if self.snap:
+            self.render_table(self.snap)
+
     def action_cycle_sort(self) -> None:
         self.sort_idx = (self.sort_idx + 1) % len(self.sorts)
+        self.sort_reverse = False
         if self.snap:
             self.render_table(self.snap)
 
