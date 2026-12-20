@@ -1257,7 +1257,7 @@ class GpuTaskManager(App):
         self.query_one("#chart-mode", Select).value = nxt
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "chart-mode" and isinstance(event.value, int):
+        if self.is_running and event.select.id == "chart-mode" and isinstance(event.value, int):
             self.chart_idx = event.value
             self.render_charts()
 

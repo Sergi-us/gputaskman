@@ -3649,6 +3649,16 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.hist_clock.clear()
                 self.assertEqual(app.chart_series(index, None)[1], 1)
 
+    async def test_chart_selection_changed_after_shutdown_is_ignored(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(117, 59)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+            event = SimpleNamespace(select=SimpleNamespace(id="chart-mode"),
+                                    value=app.CHARTS.index("SM clock"))
+            app.on_select_changed(event)
+
     async def test_intel_gt_clock_labels_update_with_selected_gpu(self):
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
