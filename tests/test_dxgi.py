@@ -22,9 +22,13 @@ STARDESK = "StarDesk Virtual Display Adapter"
 
 class IdentityApiTests(unittest.TestCase):
     def setUp(self):
-        self.user, self.setup = Mock(), Mock()
+        dxgi._arrival_cache.clear()
+        self.addCleanup(dxgi._arrival_cache.clear)
+        self.user, self.setup, self.gdi = Mock(), Mock(), Mock()
         self.user.DisplayConfigGetDeviceInfo.side_effect = self.get_name
         self.setup.SetupDiCreateDeviceInfoList.return_value = 123
+        self.setup.SetupDiGetClassDevsW.return_value = 456
+        self.setup.SetupDiEnumDeviceInterfaces.return_value = False
         self.setup.SetupDiOpenDeviceInterfaceW.return_value = True
         self.setup.SetupDiGetDeviceInterfaceDetailW.return_value = True
         self.setup.SetupDiGetDeviceInstanceIdW.side_effect = self.get_instance
@@ -37,7 +41,7 @@ class IdentityApiTests(unittest.TestCase):
         self.addCleanup(self.last_error.stop)
 
     def load(self, name, **kwargs):
-        return {"user32": self.user, "setupapi": self.setup}[name]
+        return {"user32": self.user, "setupapi": self.setup, "gdi32": self.gdi}[name]
 
     def get_name(self, header):
         request = ctypes.cast(header, ctypes.POINTER(dxgi._AdapterName)).contents
@@ -136,9 +140,125 @@ class IdentityApiTests(unittest.TestCase):
             self.assertEqual(dxgi._EnumAdapters3.adapters.offset, 16)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfoHeader), 20)
         self.assertEqual(ctypes.sizeof(dxgi._AdapterName), 276)
+        self.assertEqual(ctypes.sizeof(dxgi._OpenAdapterFromDeviceName),
+                         24 if ctypes.sizeof(ctypes.c_void_p) == 8 else 16)
         size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInterface), size)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfo), size)
+
+    def _configure_arrival_fallback(self, entries):
+        closed_handles = []
+        self.user.DisplayConfigGetDeviceInfo.side_effect = self._empty_displayconfig_path
+
+        def enum_iface(devices, dev_info, guid, index, iface):
+            return index < len(entries)
+
+        def get_detail(devices, iface, detail, size, required, info):
+            idx = self._enum_index
+            path, _, _, _ = entries[idx]
+            encoded = (path + "\0").encode("utf-16-le")
+            ctypes.memmove(ctypes.addressof(detail) + 4, encoded, len(encoded))
+            info._obj.instance = idx + 10
+            return True
+
+        def open_by_name(ptr):
+            req = ptr._obj
+            for idx, (path, status, luid, handle) in enumerate(entries):
+                if req.device_name == path:
+                    if status == 0:
+                        req.handle = handle
+                        req.luid = dxgi._LUID(luid & 0xffffffff, ctypes.c_int32(luid >> 32).value)
+                    return status
+            return 1
+
+        def close_handle(ptr):
+            closed_handles.append(ptr._obj.value)
+            return 0
+
+        self._enum_index = 0
+
+        def enum_tracked(devices, dev_info, guid, index, iface):
+            if index < len(entries):
+                self._enum_index = index
+                return True
+            return False
+
+        self.setup.SetupDiEnumDeviceInterfaces.side_effect = enum_tracked
+        self.setup.SetupDiGetDeviceInterfaceDetailW.side_effect = get_detail
+        self.gdi.D3DKMTOpenAdapterFromDeviceName.side_effect = open_by_name
+        self.gdi.D3DKMTCloseAdapter.side_effect = close_handle
+        return closed_handles
+
+    def _empty_displayconfig_path(self, header):
+        request = ctypes.cast(header, ctypes.POINTER(dxgi._AdapterName)).contents
+        request.path = ""
+        return 0
+
+    def test_display_arrival_fallback_resolves_render_only_luid(self):
+        target_luid = 0xfedcba9800020452
+        entries = [
+            (r"\\?\pci#other#{1ca05180}", 0, 0x1111, 701),
+            (r"\\?\pci#dgpu#{1ca05180}", 0, target_luid, 702),
+        ]
+        closed = self._configure_arrival_fallback(entries)
+        dgpu_inst = r"PCI\VEN_10DE&DEV_1FB9&SUBSYS_097D1028\4&123456"
+        self.setup.SetupDiGetDeviceInstanceIdW.side_effect = (
+            lambda handle, info, buf, length, req: setattr(buf, "value", dgpu_inst) or True
+        )
+        self.assertEqual(dxgi.adapter_identity(target_luid), (dgpu_inst, STARDESK))
+        self.assertEqual(closed, [701, 702])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
+        self.setup.SetupDiCreateDeviceInfoList.assert_not_called()
+
+    def test_displayconfig_error_and_fallback_miss_raise_original_error(self):
+        self.user.DisplayConfigGetDeviceInfo.side_effect = None
+        self.user.DisplayConfigGetDeviceInfo.return_value = 87
+        entries = [(r"\\?\pci#other#{1ca05180}", 0, 0x9999, 801)]
+        closed = self._configure_arrival_fallback(entries)
+        # Re-override DisplayConfig to return non-zero error 87
+        self.user.DisplayConfigGetDeviceInfo.side_effect = None
+        self.user.DisplayConfigGetDeviceInfo.return_value = 87
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable \\(error 87\\)"):
+            dxgi.adapter_identity(0x20452)
+        self.assertEqual(closed, [801])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
+
+        self.setup.SetupDiGetClassDevsW.return_value = ctypes.c_void_p(-1).value
+        self.setup.SetupDiDestroyDeviceInfoList.reset_mock()
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable \\(error 87\\)"):
+            dxgi.adapter_identity(0x30452)
+        self.setup.SetupDiDestroyDeviceInfoList.assert_not_called()
+
+    def test_display_arrival_scan_runs_once_per_luid(self):
+        target_luid = 0x20452
+        self._configure_arrival_fallback([(r"\\?\pci#dgpu#{1ca05180}", 0, target_luid, 702)])
+
+        def calls():
+            return (self.setup.SetupDiGetClassDevsW.call_count,
+                    self.setup.SetupDiEnumDeviceInterfaces.call_count,
+                    self.gdi.D3DKMTOpenAdapterFromDeviceName.call_count)
+
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        after_hit = calls()
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        self.assertEqual(calls(), after_hit)
+
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        after_miss = calls()
+        self.assertEqual(after_miss[0], after_hit[0] + 1)  # a different LUID still scans
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        self.assertEqual(calls(), after_miss)
+
+    def test_display_arrival_empty_instance_raises_and_closes_handles(self):
+        entries = [(r"\\?\pci#dgpu#{1ca05180}", 0, 0x20452, 901)]
+        closed = self._configure_arrival_fallback(entries)
+        self.setup.SetupDiGetDeviceInstanceIdW.side_effect = None
+        with self.assertRaisesRegex(OSError, "instance is empty"):
+            dxgi.adapter_identity(0x20452)
+        self.assertEqual(closed, [901])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
 
 
 class ComputeAdapterTests(unittest.TestCase):
