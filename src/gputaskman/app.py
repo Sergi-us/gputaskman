@@ -226,7 +226,7 @@ it is never GPU bytes and never added to a GPU total. `n/a` means the OS wouldn'
 row seen from WSL); `…` means one more sample is needed. Inside WSL they describe the Linux VM.
 `--no-system` hides them.
 
-Keys: `↑/↓` select · `s` sort · `c` chart · `a` show all · `p` pause · `?` this help · `q` quit
+Keys: `↑/↓` select · `s` sort (underlined column header) · `c` chart · `a` show all · `p` pause · `?` this help · `q` quit
 
 All eight trend charts are visible by default. They stack in narrow terminals and
 share rows when there is room. Click the **Charts** dropdown to show all charts or
@@ -307,6 +307,9 @@ class GpuTaskManager(App):
              ("name", lambda r: r.name.lower())]
     SYSTEM_SORTS = [("RAM", lambda r: (r.ram is None, -(r.ram or 0))),  # unknown last; a measured 0 is not unknown
                     ("CPU%", lambda r: (r.cpu is None, -(r.cpu or 0)))]
+    # Which column each sort key orders (the sort lambdas above already set the direction).
+    SORT_COLUMNS = {"VRAM": "VRAM", "GPU%": "GPU%", "Shared": "Shared", "paged": "Paged",
+                    "name": "Process", "RAM": "RAM", "CPU%": "CPU%"}
     CHART_COLORS = {
         "GPU": "#4ade80",
         "SM clock": "#fb923c",
@@ -339,6 +342,7 @@ class GpuTaskManager(App):
         self._row_snapshots: dict[str, Snapshot] = {}
         self.selected_key: str | None = None  # ProcRow.key: Linux and Windows host PIDs can collide
         self.sort_idx = 0
+        self._shown_sort: str | None = None
         self.show_all = False
         self.paused = False
         self.monitoring = False
@@ -386,14 +390,27 @@ class GpuTaskManager(App):
 
     def on_mount(self) -> None:
         t = self.query_one("#procs", DataTable)
-        cols = ["PID", "Process", "Kind", "Runtime", "VRAM", "Shared", "Paged", "GPU%", "3D", "Copy", "Video"]
-        if self.system:
-            cols += ["RAM", "CPU%"]
-        for col in (*cols, "What's inside"):
-            t.add_column(col, key=col)
+        self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
         t.focus()
         self.poll()
+
+    def _table_columns(self) -> list[str]:
+        cols = ["PID", "Process", "Kind", "Runtime", "VRAM", "Shared", "Paged", "GPU%", "3D", "Copy", "Video"]
+        if self.system:
+            cols += ["RAM", "CPU%"]
+        cols.append("What's inside")
+        if len(self.snapshots) > 1:
+            cols.append("GPU")
+        return cols
+
+    def _set_columns(self, t: DataTable, sort_name: str) -> None:
+        """(Re)build headers, underlining the sorted column's label."""
+        active = self.SORT_COLUMNS.get(sort_name)
+        t.clear(columns=True)
+        for col in self._table_columns():
+            label = Text(col, style="underline") if col == active else Text(col)
+            t.add_column(label, key=col)
 
     @work(thread=True, exclusive=True)
     def poll(self) -> None:
@@ -885,6 +902,10 @@ class GpuTaskManager(App):
         if len(self.snapshots) > 1 and not any(snap.backend == "wsl" for snap in self.snapshots):
             rows.sort(key=self.sorts[self.sort_idx][1])
         keep = self.selected_key
+        sort_name = self.sorts[self.sort_idx][0]
+        if sort_name != self._shown_sort:  # only rebuild headers when the sort key changes
+            self._set_columns(t, sort_name)
+            self._shown_sort = sort_name
         t.clear()
 
         def pct(v: float | None) -> Text:

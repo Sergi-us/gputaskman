@@ -798,7 +798,7 @@ uv run --locked gputaskman --help
 | Key | Action |
 |---|---|
 | Up / Down | Select a process and inspect it |
-| `s` | Cycle sort: VRAM, GPU%, shared system memory, paged, name (then RAM, CPU% unless `--no-system`) |
+| `s` | Cycle sort: VRAM, GPU%, shared system memory, paged, name (then RAM, CPU% unless `--no-system`). The sorted column's header label is underlined |
 | `c` | Cycle all charts or a single metric (also available in the **Charts** dropdown) |
 | `a` | Switch between top and all collected processes |
 | `m` | Toggle full diagnostics / slim monitoring |
