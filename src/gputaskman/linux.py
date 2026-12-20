@@ -248,12 +248,11 @@ def nvidia_module_flavor() -> str | None:
 def _nvml_pids_are_local(nv_pids: set[int], compute_pids: set[int], holders: set[int], me: int) -> bool:
     """In a child PID namespace, whether this sample's NVML PIDs are already this namespace's PIDs.
 
-    Only consulted when the kernel module is not known to be proprietary (see nvidia_module_flavor). Every
-    NVML PID must be a local process holding an NVIDIA device (not this monitor, which holds the device
-    without a context), and every compute PID must also have libcuda mapped. One PID that fails sends the
-    whole sample down the host-PID path, so a mixed or racing sample never yields a measured local owner.
-    Residual risk, when the flavor is unknown: a host-PID driver whose every PID happens to equal a local
-    CUDA holder's PID is read as local, putting measured bytes on the wrong local process."""
+    Only consulted on the open kernel module (see nvidia_module_flavor); an unknown or proprietary flavor
+    keeps the host-PID path. Every NVML PID must be a local process holding an NVIDIA device (not this
+    monitor, which holds the device without a context), and every compute PID must also have libcuda
+    mapped. One PID that fails sends the whole sample down the host-PID path, so a mixed or racing sample
+    never yields a measured local owner."""
     return (all(p in holders and p != me for p in nv_pids)
             and all(has_cuda(p) for p in compute_pids))
 
@@ -493,9 +492,9 @@ class LinuxCounters:
             return
         holders = nvidia_holders()
         me = os.getpid()
-        # The proprietary module lists host PIDs (measured, see nvidia_module_flavor), so a local PID that
-        # happens to match is a coincidence there; otherwise the sample's own evidence decides.
-        if child and nvidia_module_flavor() != "proprietary" and \
+        # Only the open module has listed container PIDs (measured, see nvidia_module_flavor). On any other
+        # or unknown flavor a local PID that happens to match may be a coincidence, so it is never trusted.
+        if child and nvidia_module_flavor() == "open" and \
                 _nvml_pids_are_local(nv_pids, self._compute_pids, holders, me):
             self._matcher.update([], [])
             return

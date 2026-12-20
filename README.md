@@ -279,10 +279,10 @@ explanation or when all viable matches give exactly the same bytes.
 Some drivers report the container's own PIDs instead. On 15 hosts measured in Docker containers with their own PID
 namespace (Vast.ai, drivers 535–620, x86, GB10, GB200, GB300), every host on NVIDIA's open kernel module listed
 container PIDs and every proprietary-module host listed host PIDs; the same driver version (595.91) went both ways.
-The flavor is read from `/proc/driver/nvidia/version`. On the proprietary module NVML PIDs are always host PIDs.
-Otherwise the sample decides: when every NVML PID is a local process holding an NVIDIA device (and every compute PID
-also maps `libcuda.so`), the rows are measured local rows as on bare metal; one PID that does not resolve sends the
-whole sample down the host-PID path below. Not yet validated: Kubernetes, Podman, `--pid=host`.
+The flavor is read from `/proc/driver/nvidia/version`. NVML PIDs are trusted as local only on the open module, and
+only when every NVML PID is a local process holding an NVIDIA device (and every compute PID also maps `libcuda.so`);
+then the rows are measured local rows as on bare metal. On the proprietary module, when the flavor is unknown, or when
+one PID does not resolve, the whole sample takes the host-PID path below. Not yet validated: Kubernetes, Podman, `--pid=host`.
 
 Guessed local rows carry `vram_attributed: false`, `vram_bytes: null` and the candidate's bytes in
 `vram_inferred_bytes` with `vram_inferred_by: "order"`. They are display hints, not measured process

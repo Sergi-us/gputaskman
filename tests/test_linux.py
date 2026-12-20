@@ -716,6 +716,7 @@ class ContainerTests(unittest.TestCase):
     def test_driver_reporting_container_pids_gives_measured_local_rows(self):
         # Measured on GB200 (driver 595.91.07, open kernel module) in a Docker container with its own PID
         # namespace: NVML listed container PID 3512, which held /dev/nvidia* and mapped libcuda.
+        self.flavor = "open"
         fake = FakeNvml(compute=[proc(3512, 9305063424)], samples=[sample(3512, 60)])
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
             c = linux.LinuxCounters()
@@ -740,6 +741,7 @@ class ContainerTests(unittest.TestCase):
 
     def test_one_unresolvable_pid_sends_the_whole_sample_down_the_host_path(self):
         # Mixed: 547 is a local CUDA holder, 2029701 is not in this /proc. Neither becomes a measured local row.
+        self.flavor = "open"
         fake = FakeNvml(compute=[proc(547, GiB), proc(2029701, 2 * GiB)])
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
             c = linux.LinuxCounters()
@@ -752,6 +754,7 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(c.host_procs, {})
 
     def test_local_evidence_needs_libcuda_for_compute_and_excludes_this_monitor(self):
+        self.flavor = "open"
         for holders, cuda in (({547}, set()), ({os.getpid()}, {os.getpid()})):
             pid = next(iter(holders))
             fake = FakeNvml(compute=[proc(pid, GiB)])
@@ -761,21 +764,26 @@ class ContainerTests(unittest.TestCase):
                 self.sample(c, fake, holders=holders, cuda=cuda)
                 self.assertEqual(set(c.host_procs[KEY]), {pid})
 
-    def test_coincidence_of_every_host_pid_with_a_local_cuda_holder_reads_as_local(self):
-        # Documented residual risk: a host-PID driver whose only PID equals a local CUDA holder's PID cannot
-        # be told apart from a container-PID driver. A partial coincidence is still caught (see
-        # test_a_host_pid_equal_to_a_local_pid_is_still_a_host_pid); an unknown namespace never trusts it.
+    def test_full_coincidence_reads_as_local_only_on_the_open_module(self):
+        # A host-PID driver whose only PID equals a local CUDA holder's PID looks like a container-PID driver,
+        # so an unknown flavor keeps the host path; only the open module (measured) trusts the evidence. An
+        # unknown namespace never trusts it.
         fake = FakeNvml(compute=[proc(100, GiB)])
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
             c = linux.LinuxCounters()
         per = self.sample(c, fake, holders={100}, cuda={100})
+        self.assertEqual((per[100].dedicated, per[100].inferred_by), (0.0, "order"))
+        self.assertEqual(set(c.host_procs[KEY]), {100})
+        self.flavor = "open"
+        per = self.sample(c, fake, holders={100}, cuda={100})
         self.assertEqual((per[100].dedicated, per[100].inferred_by), (GiB, ""))
+        self.assertEqual(c.host_procs, {})
         self.child = None
         per = self.sample(c, fake, holders={100}, cuda={100})
         self.assertEqual((per[100].inferred_by, set(c.host_procs[KEY])), ("order", {100}))
 
     def test_proprietary_module_never_reads_a_matching_local_pid_as_local(self):
-        # 595.91.07 proprietary (x86, measured) listed host PIDs; the coincidence risk above is closed there.
+        # 595.91.07 proprietary (x86, measured) listed host PIDs.
         self.flavor = "proprietary"
         fake = FakeNvml(compute=[proc(100, GiB)])
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
