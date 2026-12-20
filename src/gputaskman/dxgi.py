@@ -230,7 +230,8 @@ def _identity_from_display_arrival(luid: int) -> tuple[str, str] | None:
             if not setup.SetupDiGetDeviceInterfaceDetailW(
                     devices, ctypes.byref(interface), detail, ctypes.sizeof(detail), None, ctypes.byref(info)):
                 continue
-            device_path = ctypes.wstring_at(ctypes.addressof(detail) + 4)
+            # Windows writes UTF-16LE; decode explicitly rather than with the host's wchar_t width.
+            device_path = detail.raw[4:].decode("utf-16-le", "ignore").split("\0", 1)[0]
             if not device_path:
                 continue
             request = _OpenAdapterFromDeviceName(device_path, 0, _LUID(0, 0))
