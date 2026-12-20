@@ -53,6 +53,27 @@ class AscendTests(unittest.TestCase):
         self.assertEqual((rows[1]["npu"], rows[1]["name"], rows[1]["temp"], rows[1]["aicore"]),
                          (1, "310P3", -5, 7))
 
+    def test_parse_info_malformed_zero_domain_tail_never_replaces_a_head(self):
+        for bad_bus in ("0000:0a:00.z", "0000:0a:00"):
+            with self.subTest(bus=bad_bus):
+                text = (
+                    "| 0 310P3 | OK | 15.2 45 0 / 0 |\n"
+                    f"| 0 0 | {bad_bus} | 3 12 / 100 |\n"
+                    "| 0 0 | 0000:0b:00.0 | 4 24 / 100 |\n"
+                )
+                (row,) = ascend.parse_info(text)
+                self.assertEqual((row["npu"], row["name"], row["health"], row["bus"]),
+                                 (0, "310P3", "OK", "0000:0b:00.0"))
+
+    def test_parse_info_oversized_numbers_are_unknown_not_errors(self):
+        huge = "9" * 5000
+        text = (
+            f"| 0 310P3 | OK | 15.2 {huge} 0 / 0 |\n"
+            f"| 0 0 | 0000:0a:00.0 | {huge} {huge} / {huge} |\n"
+        )
+        (row,) = ascend.parse_info(text)
+        self.assertEqual((row["temp"], row["aicore"], row["mem_used"], row["mem_total"]), (None, None, None, None))
+
     def test_chip_keys_do_not_collide_with_other_pci_devices(self):
         self.assertNotEqual(ascend.chip_adapter_key("0000:0a:00.0", 0),
                             linux.pci_key("000a:00:00.0"))

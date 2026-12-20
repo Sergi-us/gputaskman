@@ -64,8 +64,9 @@ class AscendChip:
 
 
 _PCI_BUS_RE = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9a-fA-F]+\.[0-9a-fA-F]+")
-_ASCII_INT_RE = re.compile(r"[0-9]+")
-_ASCII_SIGNED_INT_RE = re.compile(r"-?[0-9]+")
+# Bounded so int() never sees a token past CPython's digit limit.
+_ASCII_INT_RE = re.compile(r"[0-9]{1,9}")
+_ASCII_SIGNED_INT_RE = re.compile(r"-?[0-9]{1,9}")
 
 
 def parse_info(text: str) -> list[dict]:
@@ -83,15 +84,15 @@ def parse_info(text: str) -> list[dict]:
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) < 3:
             continue
-        m = re.match(r"^(\d+)\s+(\d+)$", cells[0])
+        m = re.match(r"^([0-9]{1,9})\s+([0-9]{1,9})$", cells[0])
         if m and _PCI_BUS_RE.fullmatch(cells[1]):
             if head is None:
                 continue
-            hm = re.match(r"^(\d+)\s+(\S+)$", head[0])
+            hm = re.match(r"^([0-9]{1,9})\s+(\S+)$", head[0])
             if not hm:
                 head = None
                 continue
-            mt = re.search(r"(\d+)\s*/\s*(\d+)", cells[2])
+            mt = re.search(r"(?<![0-9])([0-9]{1,15})\s*/\s*([0-9]{1,15})(?![0-9])", cells[2])
             ht = head[2].split()
             ct = cells[2].split()
             chips.append({
@@ -104,7 +105,10 @@ def parse_info(text: str) -> list[dict]:
                 "mem_total": int(mt.group(2)) if mt else None,
             })
             head = None
-        elif re.match(r"^(\d+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1]):
+        # A tail-shaped row (chip and device ids, then a PCI-like cell) is never a head, even when its
+        # bus is malformed: head rows carry a health word in the second cell.
+        elif (re.match(r"^(\d+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1])
+              and not (re.fullmatch(r"\d+\s+\d+", cells[0]) and ":" in cells[1])):
             head = cells
     return chips
 
