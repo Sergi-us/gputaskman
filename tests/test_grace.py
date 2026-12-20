@@ -29,19 +29,21 @@ class TopologyTests(unittest.TestCase):
         (path / "meminfo").write_text(f"Node {number} MemTotal:       {kb} kB\n", encoding="utf-8")
         (path / "cpulist").write_text(cpus + "\n", encoding="utf-8")
 
-    def test_two_cpu_nodes_sorted_and_offline_placeholders(self):
+    def test_two_cpu_nodes_sorted_and_zero_capacity_placeholder(self):
         self.node(1, "72-143", kb=2048)
         self.node(0, "0-71", kb=1024)
         self.node(4, kb=0)
+        (self.root / "online").write_text("0-1,4\n", encoding="utf-8")
         (self.root / "node0_note").write_text("ignored", encoding="utf-8")
         topo = grace.topology(None, self.root)
         self.assertEqual(topo, grace.C2CTopology({0: MiB, 1: 2 * MiB}, None, "not_exposed"))
         self.assertEqual(list(topo.cpu_total_bytes), [0, 1])
         self.assertEqual(grace.topology(-1, self.root), topo)
-        offline = grace.topology(4, self.root)
-        self.assertEqual(offline.hbm_status, "not_exposed")
-        self.assertIsNone(offline.hbm_node)
-        self.assertIn("N4 is offline", offline.reason)
+        self.assertEqual(
+            grace.topology(4, self.root),
+            grace.C2CTopology({0: MiB, 1: 2 * MiB}, None, "not_exposed",
+                              "NUMA node N4 reports zero memory capacity in sysfs"),
+        )
 
     def test_only_the_paired_memory_node_is_hbm(self):
         self.node(0, "0-71")

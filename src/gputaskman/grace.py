@@ -56,7 +56,7 @@ def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")
         gpu_node = None
     cpu = {}
     memory_only = set()
-    offline_memory_only = set()
+    zero_capacity_memory_only = set()
     try:
         for path in root.glob("node[0-9]*"):
             if not path.name[4:].isdigit():
@@ -68,9 +68,9 @@ def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")
                 raise ValueError
             size = int(match[1]) * 1024
             has_cpus = bool((path / "cpulist").read_text(encoding="utf-8").strip())
-            if not size:  # Zero-capacity placeholders can exist even with HBM hidden or offline.
+            if not size:
                 if not has_cpus:
-                    offline_memory_only.add(node)
+                    zero_capacity_memory_only.add(node)
                 continue
             if has_cpus:
                 cpu[node] = size
@@ -83,8 +83,8 @@ def topology(gpu_node: int | None, root: Path = Path("/sys/devices/system/node")
     cpu = dict(sorted(cpu.items()))
     if gpu_node in memory_only:
         return C2CTopology(cpu, gpu_node, "online")
-    if gpu_node in offline_memory_only:
-        return C2CTopology(cpu, None, "not_exposed", f"NUMA node N{gpu_node} is offline in sysfs")
+    if gpu_node in zero_capacity_memory_only:
+        return C2CTopology(cpu, None, "not_exposed", f"NUMA node N{gpu_node} reports zero memory capacity in sysfs")
     if not memory_only and gpu_node is None:
         return C2CTopology(cpu, None, "not_exposed")
     return C2CTopology(cpu, None, "unknown", "NVML could not be paired with a memory-only NUMA node")
