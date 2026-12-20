@@ -453,6 +453,30 @@ class GpuTaskManager(App):
             title = str(key.value)
             column.label = Text(title, style="underline") if title == active else Text(title)
 
+    def _scroll_sort_into_view(self) -> None:
+        """Keep the sorted column's header visible when cycling with s on a narrow terminal."""
+        name = self.SORT_COLUMNS.get(self.sorts[self.sort_idx][0])
+        t = next(iter(self.query("#procs")), None)
+        if name is None or not isinstance(t, DataTable):
+            return
+        key = next((key for key in t.columns if str(key.value) == name), None)
+        if key is None:
+            return
+        viewport = t.scrollable_content_region.width
+        if viewport <= 0:
+            return
+        region = t._get_column_region(t.get_column_index(key))
+        left = float(t.scroll_x)
+        right = left + viewport
+        target = left
+        if region.x < left:
+            target = float(region.x)
+        elif region.x + region.width > right:
+            target = float(region.x + region.width - viewport)
+        target = max(0.0, min(target, float(t.max_scroll_x)))
+        if target != left:
+            t.scroll_to(x=target, y=None, animate=False, force=True)
+
     @work(thread=True, exclusive=True)
     def poll(self) -> None:
         worker = get_current_worker()
@@ -931,6 +955,7 @@ class GpuTaskManager(App):
 
     def render_table(self, s: Snapshot) -> None:
         t = self.query_one("#procs", DataTable)
+        saved_scroll_x = float(t.scroll_x)
         rows = [r for snap in self.snapshots for r in self.visible_rows(snap)] if len(self.snapshots) > 1 else self.visible_rows(s)
         if len(self.snapshots) > 1:
             rows = [r for r in rows if not (
@@ -1007,6 +1032,9 @@ class GpuTaskManager(App):
                 t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
             except Exception:
                 pass
+        if saved_scroll_x:
+            # DataTable.clear() resets the horizontal scroll; keep a narrow/zoomed view in place.
+            t.scroll_to(x=min(saved_scroll_x, float(t.max_scroll_x)), y=None, animate=False, force=True)
         t.border_subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
         if s.backend == "wsl" and not any(not r.host for r in s.procs):
             t.border_subtitle = WSL_EMPTY
@@ -1214,6 +1242,7 @@ class GpuTaskManager(App):
         self.sort_reverse = False
         if self.snap:
             self.render_table(self.snap)
+            self._scroll_sort_into_view()
 
     @property
     def available_charts(self) -> list[int]:

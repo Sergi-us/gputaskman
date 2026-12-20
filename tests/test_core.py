@@ -4117,6 +4117,46 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.sort_idx, 0)
                 self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
 
+    async def test_refresh_keeps_horizontal_scroll(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(80, 30)) as pilot:
+                s = snapshot()
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertGreater(table.max_scroll_x, 30)
+                table.scroll_to(x=30, animate=False, force=True)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+                app.apply(s)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+                app.render_table(s)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+
+    async def test_s_scrolls_the_active_column_into_view(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(80, 30)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertGreater(table.max_scroll_x, 0)
+                for _ in app.sorts:
+                    await pilot.press("s")
+                    await pilot.pause()
+                    column = GpuTaskManager.SORT_COLUMNS[app.sorts[app.sort_idx][0]]
+                    key = next((key for key in table.columns if str(key.value) == column), None)
+                    if key is None:
+                        continue
+                    region = table._get_column_region(table.get_column_index(key))
+                    viewport = table.scrollable_content_region.width
+                    self.assertGreaterEqual(region.x, table.scroll_x, column)
+                    self.assertLessEqual(region.x + region.width, table.scroll_x + viewport, column)
+                self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
+
     async def test_clicking_the_sorted_column_reverses_the_order(self):
         with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
             app = GpuTaskManager()
