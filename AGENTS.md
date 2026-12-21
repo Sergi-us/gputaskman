@@ -104,9 +104,26 @@ identify everything immediately; the TUI spreads scans across refreshes.
 
 ## Verify
 
+**Definition of done:** Run `pwsh -NoProfile -File .\scripts\verify.ps1` and the tests for the
+changed behavior. Check what users see in text and JSON, including a case where the evidence
+is missing or ambiguous. Report the revision, exact commands, results and anything unverified.
+For hardware claims, give the machine, driver and workload or say **not validated on hardware**.
+
+The fast check replays rounded WSL2 context sizes and order through the host parser, collector
+and reports, then checks a synthetic broken counter. It needs `uv`, not WSL or a GPU. Without
+PowerShell, run `uv run --locked python -m unittest -v tests.test_wslhost` for the wider WSL suite.
+PR CI includes both cases through normal unittest discovery. See the [verify skill](.github/skills/verify/SKILL.md).
+
+Full hardware-independent suite:
+
 ```powershell
 uv sync --locked
 uv run --locked python -m unittest discover -s tests -q
+```
+
+Separate live checks (only on a suitable machine; keep raw output private):
+
+```powershell
 uv run --locked gputaskman --once
 uv run --locked gputaskman --json
 ```
