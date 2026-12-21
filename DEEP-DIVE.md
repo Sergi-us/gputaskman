@@ -1254,15 +1254,17 @@ The ordinary process list adds rows that share a name, so two `python` workers c
 one can rise while the other falls and the combined peak stays flat. Growth tracks a process by host
 namespace, positive integer PID, and a finite positive `started_at`. Local, Windows host, and NVML
 host PIDs stay distinct. A name is only a label. There is no name or port fallback. Older recordings
-and protected processes that lack a usable creation time are left out of this section. Creation times
-that stay within two seconds of each other can belong to one segment; a wider spread, or a conflicting
-time, ends the previous segment. Duplicate rows for one host and PID in a snapshot make that
-observation ambiguous.
+and protected processes that lack a usable creation time are left out of this section. A segment
+can keep readings only while the full range of its start times stays within two seconds; a wider
+range, or a conflicting time, ends the previous segment. Duplicate rows for one host and PID in a
+snapshot make that observation ambiguous.
 
-Only measured `processes[].vram_bytes` count. A measured 0 stays 0. A missing process, a null or
-inferred-only row, an explicitly unattributed row, a malformed reading, a non-increasing `taken`, or a
-line that does not parse between two valid frames breaks that segment. Nothing is filled with zero or
-interpolated. Each run is analysed on its own.
+Only measured `processes[].vram_bytes` count. A measured 0 stays 0. An older row that has no
+`vram_attributed` flag still counts when those bytes are a measured reading; only an explicit false
+marks the row unattributed. A missing process, a null or inferred-only row, an explicitly
+unattributed row, a malformed reading, a non-increasing `taken`, or a line that does not parse
+between two valid frames breaks that segment. Nothing is filled with zero or interpolated. Each run
+is analysed on its own.
 
 A segment is eligible once identity and continuity hold, it lasts at least 60 seconds, and each of
 three equal time intervals has at least three readings. An exact internal boundary belongs to the
@@ -1275,15 +1277,17 @@ are counted and are not findings. If no segment is eligible, the text says there
 continuous measurements. If some were eligible and none grew, it says no sustained growth was
 detected.
 
-`--json` adds `vram_growth` on each run: `eligible_segments`, `status`, `findings`, and counts of rows
-that lacked a creation time or measured bytes. Each finding keeps host, PID, name, `started_at`,
-observed start and end, sample count, the three median byte readings, the early and late
-representative timestamps, `growth_bytes`, and `bytes_per_hour`. Bytes are raw measured integers.
-The hourly rate is derived as `(late_bytes - early_bytes) * 3600 / (late_at - early_at)` and is
-`null` when that span cannot be used. Text uses the same size and time formatters as the rest of
-`summary`, labels the rate as derived, and shows `n/a` when the rate is unavailable. Findings are
-ranked by unrounded growth, then host, PID, and segment start. Text lists the same top count as the
-process table; `--json` lists every finding.
+`--json` adds `vram_growth` on each run: `eligible_segments`, `status`, `findings`, and
+`untracked_rows` counts of `missing_started_at`, `missing_measured_bytes`, and `malformed_identity`.
+Each finding keeps host, PID, name, `started_at`, observed start and end, sample count, the three
+median byte readings, the early and late representative timestamps, `growth_bytes`, and
+`bytes_per_hour`. Bytes are raw measured integers. The hourly rate is derived as
+`(late_bytes - early_bytes) * 3600 / (late_at - early_at)` and is `null` when that span cannot be
+used. Text uses the same size and time formatters as the rest of `summary`, labels the rate as
+derived, and shows `n/a` when the rate is unavailable. When rows lack a usable creation time, the
+text also reports how many such rows were skipped. Findings are ranked by unrounded growth, then
+host, PID, and segment start. Text lists the same top count as the process table; `--json` lists
+every finding.
 
 The whole continuous segment is evaluated once. A short rise inside a much longer stable segment can
 go undetected. This version does not search a sliding window.
