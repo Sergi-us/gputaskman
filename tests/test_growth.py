@@ -486,6 +486,105 @@ class GrowthTests(unittest.TestCase):
             self.assertEqual((code, err), (0, ""))
             self.assertIn("no sustained growth detected", out)
 
+    def test_utf16_skipped_line_between_frames_breaks_growth(self):
+        samples = series(RISE)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.jsonl")
+            lines = []
+            for i, sample in enumerate(samples):
+                lines.append(json.dumps(sample))
+                if i == 3:
+                    lines.append("{not a snapshot")
+            with open(path, "wb") as f:
+                f.write(("\n".join(lines) + "\n").encode("utf-16"))
+            loaded, skipped = load(path)
+            self.assertEqual(skipped, 1)
+            self.assertEqual(getattr(loaded, "breaks", None), [3])
+            growth = summarize(loaded, skipped, vram_growth=True)["runs"][0]["vram_growth"]
+            self.assertEqual(growth["findings"], [])
+            self.assertEqual(growth["eligible_segments"], 0)
+            self.assertEqual(growth["status"], "insufficient_continuous_measurements")
+            code, out, err = cli(["summary", path, "--vram-growth", "--json"])
+            self.assertEqual((code, err), (0, ""))
+            payload = json.loads(out)
+            self.assertEqual(payload["skipped_lines"], 1)
+            self.assertEqual(payload["runs"][0]["vram_growth"]["findings"], [])
+
+    def test_text_limits_findings_and_json_lists_all(self):
+        samples = []
+        for i, rise in enumerate(RISE):
+            samples.append(snap(EPOCH + i * 60, [
+                proc(pid=pid, name=f"p{pid}", vram=mib(rise), started=STARTED) for pid in range(1, 12)
+            ]))
+        result = growth_of(samples)
+        findings = result["runs"][0]["vram_growth"]["findings"]
+        self.assertEqual(len(findings), 11)
+        text = to_text(result)
+        growth_lines = [line for line in text.splitlines() if " PID " in line]
+        self.assertEqual(len(growth_lines), 10)
+        self.assertIn("1 more finding(s); --json lists all.", text)
+        self.assertNotIn("PID 11", "\n".join(growth_lines))
+
+    def test_unavailable_rate_is_null_and_text_says_na(self):
+        result = growth_of(series(RISE))
+        finding = result["runs"][0]["vram_growth"]["findings"][0]
+        finding["bytes_per_hour"] = None
+        payload = json.loads(json.dumps(result, allow_nan=False))
+        self.assertIsNone(payload["runs"][0]["vram_growth"]["findings"][0]["bytes_per_hour"])
+        text = to_text(result)
+        growth_text = text.split("VRAM growth", 1)[1]
+        self.assertIn("n/a", growth_text)
+        self.assertNotIn("/h derived", growth_text)
+
+    def test_default_json_matches_the_ordinary_summary(self):
+        samples = series(RISE)
+        expected = {
+            "samples": 9,
+            "skipped_lines": 0,
+            "runs": [{
+                "gpu": "RTX",
+                "backend": "wddm",
+                "start": EPOCH,
+                "end": EPOCH + 480,
+                "seconds": 480.0,
+                "samples": 9,
+                "vram_total": 16 * GiB,
+                "memory_note": None,
+                "metrics": {},
+                "processes": [{
+                    "host": None,
+                    "name": "python",
+                    "peak_vram_bytes": mib(256),
+                    "peak_graphics_swapped_bytes": None,
+                    "samples_seen": 9,
+                    "peak_gpu_pct": None,
+                }],
+            }],
+        }
+        self.assertEqual(summarize(samples), expected)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.jsonl")
+            write_jsonl(path, samples)
+            code, out, err = cli(["summary", path, "--json"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out), expected)
+
+    def test_collapsed_float_timestamps_do_not_look_like_growth(self):
+        samples = series(RISE, start=1e20, step=60.0, started=1e20 - 120.0)
+        self.assertEqual(len({sample["taken"] for sample in samples}), 1)
+        growth = run_growth(samples)
+        self.assertEqual(growth["findings"], [])
+        self.assertEqual(growth["eligible_segments"], 0)
+        self.assertEqual(growth["status"], "insufficient_continuous_measurements")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.jsonl")
+            write_jsonl(path, samples)
+            loaded, skipped = load(path)
+            self.assertEqual([sample["taken"] for sample in loaded], [1e20] * 9)
+            growth = summarize(loaded, skipped, vram_growth=True)["runs"][0]["vram_growth"]
+            self.assertEqual(growth["findings"], [])
+            self.assertEqual(growth["status"], "insufficient_continuous_measurements")
+
 
 if __name__ == "__main__":
     unittest.main()
