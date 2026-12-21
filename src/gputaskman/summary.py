@@ -407,8 +407,7 @@ def to_text(d: dict, top: int = TOP) -> str:
                 head += f"{'COMPRESSED':>11}"
             out += ["", head + f"{'PEAK GPU':>10}{'SEEN':>11}"]
             for p in procs:
-                label = _growth_name(p["name"]) if "vram_growth" in r else p["name"]
-                name = (f"{'W' if p['host'] == 'windows' else 'H'}:" if p["host"] else "") + label
+                name = (f"{'W' if p['host'] == 'windows' else 'H'}:" if p["host"] else "") + p["name"]
                 swapped = (f" {_fmt(p['peak_graphics_swapped_bytes'], 'bytes'):>10}" if compressed else "")
                 out.append(f"{name[:33]:<34} {_fmt(p['peak_vram_bytes'], 'bytes'):>10}{swapped}"
                            f" {_fmt(p['peak_gpu_pct'], 'pct'):>9} {p['samples_seen']:>5}/{r['samples']:<4}")

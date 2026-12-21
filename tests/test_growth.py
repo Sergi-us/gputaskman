@@ -466,12 +466,26 @@ class GrowthTests(unittest.TestCase):
         self.assertEqual([(f["growth_bytes"], f["host"], f["pid"]) for f in findings],
                          [(mib(96), None, 2), (mib(96), None, 3), (mib(96), "windows", 2)])
 
+    def test_flag_on_keeps_ordinary_process_names_as_recorded(self):
+        samples = series(RISE, name="python  worker")
+        plain = to_text(summarize(samples))
+        flagged = to_text(growth_of(samples))
+        plain_row = [line for line in plain.splitlines() if line.startswith("python")][0]
+        flagged_row = [line for line in flagged.splitlines()
+                       if line.startswith("python") and " PID " not in line][0]
+        self.assertIn("python  worker", plain_row)
+        self.assertEqual(flagged_row, plain_row)
+        growth_row = [line for line in flagged.splitlines() if " PID 7" in line][0]
+        self.assertIn("python worker", growth_row)
+        self.assertNotIn("python  worker", growth_row)
+
     def test_text_sanitizes_names_and_survives_missing_labels(self):
         samples = series(RISE, name="py\nth\x00on-" + ("x" * 80))
         text = to_text(growth_of(samples))
-        self.assertNotIn("\nthon", text)
-        self.assertNotIn("\x00", text)
-        self.assertTrue(all(len(line) < 200 for line in text.splitlines() if "PID 7" in line or "py" in line))
+        growth_text = text.split("VRAM growth", 1)[1]
+        self.assertNotIn("\nthon", growth_text)
+        self.assertNotIn("\x00", growth_text)
+        self.assertTrue(all(len(line) < 200 for line in growth_text.splitlines() if "PID 7" in line))
         missing = series(RISE, name=None)
         for sample in missing:
             sample["processes"][0]["name"] = None
