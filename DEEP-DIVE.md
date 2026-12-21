@@ -837,7 +837,7 @@ uv run --locked gputaskman --help
 | Key | Action |
 |---|---|
 | Up / Down | Select a process and inspect it |
-| `s` | Cycle sort: VRAM, GPU%, shared system memory, paged, name (then RAM, CPU% unless `--no-system`). The sorted column's header label is underlined |
+| `s` or click a column label | Sort by that column. `s` cycles through visible columns: VRAM, Shared, Paged, GPU%, 3D, Copy, Video, RAM and CPU% (unless `--no-system`), What's inside, GPU (multiple GPUs only), PID, Process, Kind, Runtime. The active header is underlined and scrolls into view. Click it again to reverse the order; unknowns stay last within each group. If the active GPU column disappears, sorting returns to VRAM |
 | `c` | Cycle all charts or a single metric (also available in the **Charts** dropdown) |
 | `a` | Switch between top and all collected processes |
 | `m` | Toggle full diagnostics / slim monitoring |
