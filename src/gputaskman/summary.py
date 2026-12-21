@@ -57,7 +57,7 @@ def _sys(s: dict, section: str, key: str):
     return d.get(key) if isinstance(d, dict) else None
 
 
-def load(path: str) -> tuple[list[dict], int]:
+def load(path: str, breaks: list[int] | None = None) -> tuple[list[dict], int]:
     """The snapshots in a record file, in file order, and how many lines were skipped because they don't parse."""
     with open(path, "rb") as f:
         raw = f.read()
@@ -65,6 +65,7 @@ def load(path: str) -> tuple[list[dict], int]:
     encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
     text = raw.decode(encoding, errors="replace")
     samples, skipped = [], 0
+    pending_break = False
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -72,11 +73,18 @@ def load(path: str) -> tuple[list[dict], int]:
             s = json.loads(line)
         except ValueError:
             skipped += 1
+            if samples:
+                pending_break = True
             continue
         if isinstance(s, dict) and isinstance(s.get("processes"), list) and _number(s.get("taken")) is not None:
+            if pending_break and breaks is not None:
+                breaks.append(len(samples) - 1)
+            pending_break = False
             samples.append(s)
         else:
             skipped += 1
+            if samples:
+                pending_break = True
     return samples, skipped
 
 
@@ -244,7 +252,7 @@ def _memory_note(run: list[dict]) -> str | None:
     return None
 
 
-def summarize_run(run: list[dict]) -> dict:
+def summarize_run(run: list[dict], vram_growth: bool = False, break_after: set[int] | None = None) -> dict:
     metrics = {}
     for key, label, kind, read in METRICS:
         st = _stats([read(s) for s in run])
@@ -258,17 +266,31 @@ def summarize_run(run: list[dict]) -> dict:
         metrics["power"]["source"] = k
     total = next((t for t in (_number(s.get("vram_total")) for s in run) if t), None)
     span = _number(run[-1]["taken"] - run[0]["taken"])
-    return {"gpu": run[0].get("gpu"), "backend": run[0].get("backend"),
-            "start": run[0]["taken"], "end": run[-1]["taken"],
-            "seconds": round(span, 1) if span is not None else None,
-            "samples": len(run), "vram_total": total,
-            "memory_note": _memory_note(run),
-            "metrics": metrics, "processes": _processes(run)}
+    out = {"gpu": run[0].get("gpu"), "backend": run[0].get("backend"),
+           "start": run[0]["taken"], "end": run[-1]["taken"],
+           "seconds": round(span, 1) if span is not None else None,
+           "samples": len(run), "vram_total": total,
+           "memory_note": _memory_note(run),
+           "metrics": metrics, "processes": _processes(run)}
+    if vram_growth:
+        from .growth import analyze_run
+        out["vram_growth"] = analyze_run(run, break_after)
+    return out
 
 
-def summarize(samples: list[dict], skipped: int = 0) -> dict:
-    return {"samples": len(samples), "skipped_lines": skipped,
-            "runs": [summarize_run(r) for r in split_runs(samples)]}
+def summarize(samples: list[dict], skipped: int = 0, vram_growth: bool = False,
+              continuity_breaks: set[int] | None = None) -> dict:
+    if not vram_growth:
+        return {"samples": len(samples), "skipped_lines": skipped,
+                "runs": [summarize_run(r) for r in split_runs(samples)]}
+    breaks = continuity_breaks or set()
+    positions = {id(sample): index for index, sample in enumerate(samples)}
+    runs = []
+    for run in split_runs(samples):
+        local = {offset for offset, sample in enumerate(run)
+                 if positions.get(id(sample)) in breaks}
+        runs.append(summarize_run(run, True, local))
+    return {"samples": len(samples), "skipped_lines": skipped, "runs": runs}
 
 
 # ---------------------------------------------------------------- text
@@ -299,6 +321,42 @@ def _when(t: float) -> str:
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
     except (OSError, OverflowError, ValueError):
         return f"{t:.3f} unix"
+
+
+def _growth_name(name) -> str:
+    raw = name if isinstance(name, str) else ""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in raw)
+    cleaned = " ".join(cleaned.split()) or "?"
+    return cleaned[:40]
+
+
+def _growth_who(finding: dict) -> str:
+    host = finding.get("host")
+    prefix = f"{'W' if host == 'windows' else 'H'}:" if host else ""
+    return f"{prefix}{_growth_name(finding.get('name'))}  PID {finding.get('pid')}"
+
+
+def _growth_text(run: dict, top: int) -> list[str]:
+    growth = run["vram_growth"]
+    lines = ["", "VRAM growth (measured vram_bytes only; rate is derived)"]
+    findings = growth["findings"]
+    if findings:
+        shown = findings[:top]
+        for finding in shown:
+            rate = finding.get("bytes_per_hour")
+            rate_text = "n/a" if rate is None else f"{gb(rate)}/h derived"
+            lines.append(
+                f"{_growth_who(finding)}  {_when(finding['start'])} to {_when(finding['end'])}  "
+                f"{_fmt(finding['early_bytes'], 'bytes')} {_fmt(finding['middle_bytes'], 'bytes')} "
+                f"{_fmt(finding['late_bytes'], 'bytes')}  +{_fmt(finding['growth_bytes'], 'bytes')}  {rate_text}"
+            )
+        if len(findings) > top:
+            lines.append(f"{len(findings) - top} more finding(s); --json lists all.")
+    elif growth["status"] == "no_sustained_growth":
+        lines.append("no sustained growth detected")
+    else:
+        lines.append("insufficient continuous measurements")
+    return lines
 
 
 def to_text(d: dict, top: int = TOP) -> str:
@@ -336,7 +394,8 @@ def to_text(d: dict, top: int = TOP) -> str:
                 head += f"{'COMPRESSED':>11}"
             out += ["", head + f"{'PEAK GPU':>10}{'SEEN':>11}"]
             for p in procs:
-                name = (f"{'W' if p['host'] == 'windows' else 'H'}:" if p["host"] else "") + p["name"]
+                label = _growth_name(p["name"]) if "vram_growth" in r else p["name"]
+                name = (f"{'W' if p['host'] == 'windows' else 'H'}:" if p["host"] else "") + label
                 swapped = (f" {_fmt(p['peak_graphics_swapped_bytes'], 'bytes'):>10}" if compressed else "")
                 out.append(f"{name[:33]:<34} {_fmt(p['peak_vram_bytes'], 'bytes'):>10}{swapped}"
                            f" {_fmt(p['peak_gpu_pct'], 'pct'):>9} {p['samples_seen']:>5}/{r['samples']:<4}")
@@ -346,4 +405,6 @@ def to_text(d: dict, top: int = TOP) -> str:
             if compressed:
                 out.append("Compressed counts recorded graphics_swapped_bytes only (footprint swapped) "
                            "and is not added to peak VRAM.")
+        if "vram_growth" in r:
+            out += _growth_text(r, top)
     return "\n".join(out)
