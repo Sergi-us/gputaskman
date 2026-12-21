@@ -352,6 +352,18 @@ class GrowthTests(unittest.TestCase):
                 self.assertEqual(growth["status"], "insufficient_continuous_measurements")
                 self.assertGreater(growth.get("untracked_rows", {}).get("missing_started_at", 0), 0)
 
+    def test_text_reports_rows_missing_creation_times(self):
+        samples = series(RISE)
+        for sample in samples:
+            sample["processes"][0]["started_at"] = None
+        result = growth_of(samples)
+        growth = result["runs"][0]["vram_growth"]
+        self.assertEqual(growth["status"], "insufficient_continuous_measurements")
+        self.assertEqual(growth["untracked_rows"]["missing_started_at"], 9)
+        text = to_text(result)
+        self.assertIn("insufficient continuous measurements", text)
+        self.assertIn("missing creation time", text)
+
     def test_invalid_vram_readings_break_the_segment(self):
         bads = (-1, 1.5, True, float("nan"), float("inf"), 10**400, "8")
         for bad in bads:

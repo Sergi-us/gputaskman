@@ -366,6 +366,9 @@ def _growth_text(run: dict, top: int) -> list[str]:
         lines.append("no sustained growth detected")
     else:
         lines.append("insufficient continuous measurements")
+    missing = (growth.get("untracked_rows") or {}).get("missing_started_at") or 0
+    if missing:
+        lines.append(f"{missing} row(s) missing creation time.")
     return lines
 
 
