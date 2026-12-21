@@ -342,6 +342,7 @@ class GrowthTests(unittest.TestCase):
         ]
         growth = run_growth(samples)
         self.assertEqual(growth["findings"], [])
+        self.assertGreater(growth.get("untracked_rows", {}).get("malformed_identity", 0), 0)
         for started in (None, 0, -1, float("nan"), True, "1"):
             with self.subTest(started=started):
                 bad = series(RISE)
@@ -363,6 +364,14 @@ class GrowthTests(unittest.TestCase):
         text = to_text(result)
         self.assertIn("insufficient continuous measurements", text)
         self.assertIn("missing creation time", text)
+
+    def test_malformed_identity_mid_rise_is_counted(self):
+        samples = series(RISE)
+        samples[4]["processes"][0]["pid"] = True
+        growth = run_growth(samples)
+        self.assertEqual(growth["findings"], [])
+        self.assertEqual(growth["status"], "insufficient_continuous_measurements")
+        self.assertEqual(growth["untracked_rows"]["malformed_identity"], 1)
 
     def test_invalid_vram_readings_break_the_segment(self):
         bads = (-1, 1.5, True, float("nan"), float("inf"), 10**400, "8")

@@ -119,6 +119,7 @@ def analyze_run(run: list[dict], break_after: set[int] | None = None) -> dict:
     finished: list[dict] = []
     missing_started_at = 0
     missing_measured_bytes = 0
+    malformed_identity = 0
     previous_taken = None
     for index, sample in enumerate(run):
         taken = _finite(sample.get("taken"))
@@ -130,10 +131,12 @@ def analyze_run(run: list[dict], break_after: set[int] | None = None) -> dict:
         parsed = []
         for row in rows:
             if not isinstance(row, dict):
+                malformed_identity += 1
                 continue
             host_ok, host = _host_key(row)
             pid = _pid(row.get("pid"))
             if not host_ok or pid is None:
+                malformed_identity += 1
                 continue
             key = (host, pid)
             counts[key] = counts.get(key, 0) + 1
@@ -201,4 +204,5 @@ def analyze_run(run: list[dict], break_after: set[int] | None = None) -> dict:
         status = "insufficient_continuous_measurements"
     return {"eligible_segments": eligible_segments, "status": status, "findings": findings,
             "untracked_rows": {"missing_started_at": missing_started_at,
-                               "missing_measured_bytes": missing_measured_bytes}}
+                               "missing_measured_bytes": missing_measured_bytes,
+                               "malformed_identity": malformed_identity}}
