@@ -11,7 +11,7 @@ from unittest.mock import patch
 from gputaskman.cli import main
 from gputaskman.diff import SAME_PROCESS_SECS
 from gputaskman.llm import gb
-from gputaskman.summary import summarize, to_text
+from gputaskman.summary import load, summarize, to_text
 
 GiB = 1 << 30
 MiB = 1 << 20
@@ -402,6 +402,22 @@ class GrowthTests(unittest.TestCase):
             growth = payload["runs"][0]["vram_growth"]
             self.assertEqual(growth["findings"], [])
             self.assertEqual(growth["eligible_segments"], 0)
+
+    def test_summarize_after_load_without_breaks_still_splits_on_a_skipped_line(self):
+        samples = series(RISE)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                for i, sample in enumerate(samples):
+                    f.write(json.dumps(sample) + "\n")
+                    if i == 3:
+                        f.write("{not a snapshot\n")
+            loaded, skipped = load(path)
+            growth = summarize(loaded, skipped, vram_growth=True)["runs"][0]["vram_growth"]
+            self.assertEqual(skipped, 1)
+            self.assertEqual(growth["findings"], [])
+            self.assertEqual(growth["eligible_segments"], 0)
+            self.assertEqual(growth["status"], "insufficient_continuous_measurements")
 
     def test_truncated_tail_does_not_drop_a_complete_rise(self):
         samples = series(RISE)

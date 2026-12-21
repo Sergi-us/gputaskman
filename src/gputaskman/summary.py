@@ -57,6 +57,10 @@ def _sys(s: dict, section: str, key: str):
     return d.get(key) if isinstance(d, dict) else None
 
 
+class _Samples(list):
+    breaks: list[int]
+
+
 def load(path: str, breaks: list[int] | None = None) -> tuple[list[dict], int]:
     """The snapshots in a record file, in file order, and how many lines were skipped because they don't parse."""
     with open(path, "rb") as f:
@@ -64,7 +68,7 @@ def load(path: str, breaks: list[int] | None = None) -> tuple[list[dict], int]:
     # Windows PowerShell 5.1 redirects (`>`) as UTF-16; record itself and other shells write UTF-8.
     encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
     text = raw.decode(encoding, errors="replace")
-    samples, skipped = [], 0
+    samples, skipped, found = [], 0, []
     pending_break = False
     for line in text.splitlines():
         if not line.strip():
@@ -77,15 +81,19 @@ def load(path: str, breaks: list[int] | None = None) -> tuple[list[dict], int]:
                 pending_break = True
             continue
         if isinstance(s, dict) and isinstance(s.get("processes"), list) and _number(s.get("taken")) is not None:
-            if pending_break and breaks is not None:
-                breaks.append(len(samples) - 1)
+            if pending_break:
+                found.append(len(samples) - 1)
             pending_break = False
             samples.append(s)
         else:
             skipped += 1
             if samples:
                 pending_break = True
-    return samples, skipped
+    loaded = _Samples(samples)
+    loaded.breaks = found
+    if breaks is not None:
+        breaks.extend(found)
+    return loaded, skipped
 
 
 def _adapter_conflicts(known: dict, current: dict, sample: dict) -> bool:
@@ -283,7 +291,9 @@ def summarize(samples: list[dict], skipped: int = 0, vram_growth: bool = False,
     if not vram_growth:
         return {"samples": len(samples), "skipped_lines": skipped,
                 "runs": [summarize_run(r) for r in split_runs(samples)]}
-    breaks = continuity_breaks or set()
+    if continuity_breaks is None:
+        continuity_breaks = set(getattr(samples, "breaks", ()) or ())
+    breaks = continuity_breaks
     positions = {id(sample): index for index, sample in enumerate(samples)}
     runs = []
     for run in split_runs(samples):
