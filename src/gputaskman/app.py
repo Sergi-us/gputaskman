@@ -280,9 +280,20 @@ def _text_sort(value: str, row: ProcRow) -> tuple[bool, str, str, int]:
     return (not text, text, row.name.casefold(), row.pid)
 
 
-def _engine_sort(row: ProcRow, *names: str) -> tuple[bool, float, str, int]:
+def _counter_sort(value: float | None) -> tuple[bool, float]:
+    return (value is None, -value if value is not None else 0)
+
+
+def _paged_sort(row: ProcRow, snap: Snapshot) -> tuple[bool, float]:
+    if snap.backend == "metal":
+        return _counter_sort(row.gpu.graphics_swapped if row.gpu.attributed else None)
+    known = has_wddm_counters(snap, row) and row.gpu.paged_available
+    return _counter_sort(row.gpu.paged_out if known else None)
+
+
+def _engine_sort(row: ProcRow, snap: Snapshot, *names: str) -> tuple[bool, float, str, int]:
     """Descending engine load; rows without engine counters rank last, never as a measured zero."""
-    if BACKEND == "metal" or "engine" not in row.gpu.available:
+    if snap.backend == "metal" or not has_engine_counters(snap, row):
         return (True, 0.0, row.name.casefold(), row.pid)
     load = sum(row.gpu.engines.get(name, 0.0) for name in names)
     return (False, -load, row.name.casefold(), row.pid)
@@ -316,23 +327,23 @@ class GpuTaskManager(App):
         Binding("question_mark", "help", "Explain"),
     ]
     # Starting at VRAM, left to right across the table's columns, wrapping back to PID then VRAM.
-    # RAM and CPU% are inserted before What's inside when the system section is enabled.
-    SORTS = [("VRAM", lambda r: -(r.gpu.shown_vram or 0)),
-             ("Shared", lambda r: -r.gpu.shared),
-             ("paged", lambda r: -(r.gpu.paged_out if r.gpu.graphics_swapped is None else r.gpu.graphics_swapped)),
-             ("GPU%", lambda r: -r.gpu.gpu_pct),
-             ("3D", lambda r: _engine_sort(r, "3d", "compute")),
-             ("Copy", lambda r: _engine_sort(r, "copy")),
-             ("Video", lambda r: _engine_sort(r, "decode", "encode", "video")),
-             ("inside", lambda r: _text_sort(r.inside, r)),
-             ("GPU", lambda r: (r.gpu_index is None, r.gpu_index if r.gpu_index is not None else 0,
-                                r.name.casefold(), r.pid)),
-             ("PID", lambda r: (r.pid, r.kind.casefold(), r.name.casefold())),
-             ("name", lambda r: r.name.lower()),
-             ("Kind", lambda r: _text_sort(r.kind, r)),
-             ("Runtime", lambda r: _text_sort(" ".join(r.detail.runtimes[:3]), r))]
-    SYSTEM_SORTS = [("RAM", lambda r: (r.ram is None, -(r.ram or 0))),  # unknown last; a measured 0 is not unknown
-                    ("CPU%", lambda r: (r.cpu is None, -(r.cpu or 0)))]
+    # The first item of each key marks missing readings independently of sort direction.
+    SORTS = [("VRAM", lambda r, s=None: _counter_sort(r.gpu.shown_vram)),
+             ("Shared", lambda r, s: _counter_sort(r.gpu.shared if has_shared_counters(s, r) else None)),
+             ("paged", _paged_sort),
+             ("GPU%", lambda r, s: _counter_sort(r.gpu.gpu_pct if has_engine_counters(s, r) else None)),
+             ("3D", lambda r, s: _engine_sort(r, s, "3d", "compute")),
+             ("Copy", lambda r, s: _engine_sort(r, s, "copy")),
+             ("Video", lambda r, s: _engine_sort(r, s, "decode", "encode", "video")),
+             ("RAM", lambda r, s: _counter_sort(r.ram)),
+             ("CPU%", lambda r, s: _counter_sort(r.cpu)),
+             ("inside", lambda r, s: _text_sort(r.inside, r)),
+             ("GPU", lambda r, s: (r.gpu_index is None or (s.backend == "wsl" and not r.host),
+                                   r.gpu_index, r.name.casefold(), r.pid)),
+             ("PID", lambda r, s: (False, r.pid, r.kind.casefold(), r.name.casefold())),
+             ("name", lambda r, s: _text_sort(r.name, r)),
+             ("Kind", lambda r, s: _text_sort(r.kind, r)),
+             ("Runtime", lambda r, s: _text_sort(" ".join(r.detail.runtimes[:3]), r))]
     # Which column each sort key orders (the sort lambdas above already set the direction).
     SORT_COLUMNS = {"VRAM": "VRAM", "Shared": "Shared", "paged": "Paged", "GPU%": "GPU%",
                     "3D": "3D", "Copy": "Copy", "Video": "Video", "RAM": "RAM", "CPU%": "CPU%",
@@ -355,11 +366,6 @@ class GpuTaskManager(App):
         super().__init__()
         self.system = system
         self.vllm_endpoints = vllm_endpoints
-        if system:
-            at = next(i for i, (name, _) in enumerate(self.SORTS) if name == "inside")
-            self.sorts = list(self.SORTS[:at]) + list(self.SYSTEM_SORTS) + list(self.SORTS[at:])
-        else:
-            self.sorts = list(self.SORTS)
         self.host_sample: HostSample | None = None
         self.host_error: str | None = None
         self._sampler: HostSampler | None = None
@@ -370,6 +376,7 @@ class GpuTaskManager(App):
         self.host = host
         self.snap: Snapshot | None = None
         self.snapshots: list[Snapshot] = []
+        self.sorts = self._visible_sorts()
         self._histories: dict[int, dict[str, deque]] = {}
         self._row_snapshots: dict[str, Snapshot] = {}
         self.selected_key: str | None = None  # ProcRow.key: Linux and Windows host PIDs can collide
@@ -436,6 +443,10 @@ class GpuTaskManager(App):
         if len(self.snapshots) > 1:
             cols.append("GPU")
         return cols
+
+    def _visible_sorts(self):
+        columns = self._table_columns()
+        return [pair for pair in self.SORTS if self.SORT_COLUMNS[pair[0]] in columns]
 
     def _set_columns(self, t: DataTable, sort_name: str) -> None:
         """(Re)build headers, underlining the sorted column's label."""
@@ -555,12 +566,21 @@ class GpuTaskManager(App):
                 hp = host.proc(row.pid, row.detail.create_time) if host and not row.host else None
                 row.ram, row.cpu = (hp.rss, hp.cpu_pct) if hp else (None, None)
         multi = len(snapshots) > 1
-        if self.snapshots and multi != (len(self.snapshots) > 1) and self.selected_key is not None:
+        columns_changed = multi != (len(self.snapshots) > 1)
+        if self.snapshots and columns_changed and self.selected_key is not None:
             if multi:
                 self.selected_key = f"0:{self.selected_key}"
             else:
                 self.selected_key = self.selected_key[2:] if self.selected_key.startswith("0:") else None
         self.snapshots = snapshots
+        if columns_changed:
+            active = self.sorts[self.sort_idx]
+            self.sorts = self._visible_sorts()
+            if active in self.sorts:
+                self.sort_idx = self.sorts.index(active)
+            else:
+                self.sort_idx = 0
+                self.sort_reverse = False
         self._row_snapshots = {}
         for index, snap in enumerate(snapshots):
             for row in snap.procs:
@@ -922,13 +942,23 @@ class GpuTaskManager(App):
             self.call_after_refresh(self.render_dashboard)
             self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too
 
+    def _sorted_rows(self, rows: list[ProcRow], s: Snapshot) -> list[ProcRow]:
+        _, sort = self.sorts[self.sort_idx]
+
+        def key(row: ProcRow):
+            missing, *values = sort(row, self._row_snapshots.get(row.key, s))
+            # Reverse the values, not the placement of missing readings.
+            return (not missing if self.sort_reverse else missing, *values)
+
+        return sorted(rows, key=key, reverse=self.sort_reverse)
+
     def visible_rows(self, s: Snapshot) -> list[ProcRow]:
         rows = s.procs
         if not self.show_all:
             rows = [r for r in rows if not r.gpu.attributed or r.gpu.dedicated >= 32 << 20 or r.gpu.gpu_pct >= 1 or r.gpu.shared >= 64 << 20
                     or (r.gpu.wddm_dedicated_usage or 0) >= 32 << 20 or (r.gpu.wddm_shared_usage or 0) >= 64 << 20
                     or r.gpu.paged_out >= 128 << 20 or (r.gpu.graphics_swapped or 0) >= 128 << 20 or r.llm]
-        rows = sorted(rows, key=self.sorts[self.sort_idx][1], reverse=self.sort_reverse)
+        rows = self._sorted_rows(rows, s)
         vm = next((i for i, r in enumerate(rows) if r.kind == "wsl-vm"), None)
         if vm is not None and self.sorts[self.sort_idx][0] == "VRAM":
             # Linux rows share the WSL VM row's total: keep them under it, ordered by their inferred sizes.
@@ -960,8 +990,9 @@ class GpuTaskManager(App):
         if len(self.snapshots) > 1:
             rows = [r for r in rows if not (
                 self._row_snapshots[r.key].backend == "wsl" and not r.host and r.gpu_index != 0)]
-        if len(self.snapshots) > 1 and not any(snap.backend == "wsl" for snap in self.snapshots):
-            rows.sort(key=self.sorts[self.sort_idx][1], reverse=self.sort_reverse)
+        if len(self.snapshots) > 1 and (self.sorts[self.sort_idx][0] != "VRAM"
+                                       or not any(snap.backend == "wsl" for snap in self.snapshots)):
+            rows = self._sorted_rows(rows, s)
         keep = self.selected_key
         sort_name = self.sorts[self.sort_idx][0]
         if [str(key.value) for key in t.columns] != self._table_columns():
