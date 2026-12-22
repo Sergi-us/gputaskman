@@ -828,6 +828,7 @@ uv run --locked gputaskman diff before.json after.json   # compare two --json sn
 uv run --locked gputaskman record -o session.jsonl --duration 300   # append one --json snapshot per second for 5 minutes
 uv run --locked gputaskman replay session.jsonl                     # play that recording back, offline
 uv run --locked gputaskman summary session.jsonl   # average and peak readings and top processes of a recording
+uv run --locked gputaskman summary session.jsonl --vram-growth   # also list processes whose measured VRAM kept rising
 uv run --locked gputaskman compare before.jsonl after.jsonl   # offline: did the later run use more GPU memory?
 uv run --locked gputaskman --no-host    # WSL: don't read Windows host counters through interop
 uv run --locked gputaskman --no-system  # don't sample system RAM/CPU: no panel, columns, or JSON section
@@ -1214,6 +1215,8 @@ On Linux, WSL, and macOS use `head -n 1 session.jsonl > first.json` and `tail -n
 
 ```powershell
 uv run --locked gputaskman summary session.jsonl          # add --json for machine-readable output
+uv run --locked gputaskman summary session.jsonl --vram-growth
+uv run --locked gtm summary session.jsonl --vram-growth --json
 ```
 
 It prints the GPU, the number of samples and the time span, then the average and peak of VRAM used,
@@ -1239,6 +1242,55 @@ two samples are further apart than ten times the file's median interval or 60 se
 A snapshot that conflicts with a known adapter identity from earlier in the run starts a new run,
 even if the GPUs share a name and some intervening snapshots have no adapter identity.
 A slow sample or two stays inside its run; recording again tomorrow into the same file is a second run.
+
+`--vram-growth` keeps that ordinary summary and adds one section per run. Without the flag, the text
+and JSON stay as they were. The extra work is offline: it reads the same recording, never samples the
+GPU, and a growth finding still exits 0. Use it to see which process grew, during which continuous
+stretch, by how many measured bytes, and how steadily. Caching, model loading, and allocator behaviour
+can all produce a sustained rise. The report is an observed trend, not a diagnosis of a leak, a cause,
+or a time until memory is exhausted.
+
+The ordinary process list adds rows that share a name, so two `python` workers can hide each other:
+one can rise while the other falls and the combined peak stays flat. Growth tracks a process by host
+namespace, positive integer PID, and a finite positive `started_at`. Local, Windows host, and NVML
+host PIDs stay distinct. A name is only a label. There is no name or port fallback. Older recordings
+and protected processes that lack a usable creation time are left out of this section. A segment
+can keep readings only while the full range of its start times stays within two seconds; a wider
+range, or a conflicting time, ends the previous segment. Duplicate rows for one host and PID in a
+snapshot make that observation ambiguous.
+
+Only measured `processes[].vram_bytes` count. A measured 0 stays 0. An older row that has no
+`vram_attributed` flag still counts when those bytes are a measured reading; only an explicit false
+marks the row unattributed. A missing process, a null or inferred-only row, an explicitly
+unattributed row, a malformed reading, a non-increasing `taken`, or a line that does not parse
+between two valid frames breaks that segment. Nothing is filled with zero or interpolated. Each run
+is analysed on its own.
+
+A segment is eligible once identity and continuity hold, it lasts at least 60 seconds, and each of
+three equal time intervals has at least three readings. An exact internal boundary belongs to the
+later interval, and the last reading is included. Each interval is represented by the lower median of
+its measured bytes, which is an actual reading. The same lower median of timestamps is taken
+independently for the early and late intervals. A finding needs late minus early of at least 1 MiB,
+and each successive increase must be at least 20% of that total. That rule ignores a flat trace, a
+short spike, a one-step plateau, and a jump followed by tiny drift. Eligible flat or falling segments
+are counted and are not findings. If no segment is eligible, the text says there were insufficient
+continuous measurements. If some were eligible and none grew, it says no sustained growth was
+detected.
+
+`--json` adds `vram_growth` on each run: `eligible_segments`, `status`, `findings`, and
+`untracked_rows` counts of `missing_started_at`, `missing_measured_bytes`, and `malformed_identity`.
+Each finding keeps host, PID, name, `started_at`, observed start and end, sample count, the three
+median byte readings, the early and late representative timestamps, `growth_bytes`, and
+`bytes_per_hour`. Bytes are raw measured integers. The hourly rate is derived as
+`(late_bytes - early_bytes) * 3600 / (late_at - early_at)` and is `null` when that span cannot be
+used. Text uses the same size and time formatters as the rest of `summary`, labels the rate as
+derived, and shows `n/a` when the rate is unavailable. When rows lack a usable creation time, the
+text also reports how many such rows were skipped. Findings are ranked by unrounded growth, then
+host, PID, and segment start. Text lists the same top count as the process table; `--json` lists
+every finding.
+
+The whole continuous segment is evaluated once. A short rise inside a much longer stable segment can
+go undetected. This version does not search a sliding window.
 
 ### Comparing runs
 
@@ -1834,6 +1886,7 @@ downloads are bundled in this repository.
 | `diff.py` | Before/after comparison of two `--json` snapshots |
 | `record.py` | `gputaskman record`: appends one `--json` snapshot per interval to a JSON Lines file |
 | `summary.py` | `gputaskman summary`: average and peak readings and top processes per run of a record file |
+| `growth.py` | Optional `summary --vram-growth`: continuous measured VRAM rises per host PID |
 | `compare.py` | `gputaskman compare`: offline comparison of two recorded runs |
 | `replay.py` | `gputaskman replay`: offline playback of a `record` JSON Lines file |
 
